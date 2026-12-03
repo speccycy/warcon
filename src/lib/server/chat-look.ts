@@ -2,7 +2,8 @@
 // that has a chat rule switched on, and on no other, the worker reads the chat after its look at
 // the server, a few seconds apart, and answers the lines that are commands of that server: a Chat
 // command's reply goes out as a whisper or a broadcast, a Staff call goes to the organisation's
-// Discord, and a vote while a Map vote is open is counted (map-vote.ts). Everything is sent in the
+// Discord, a vote while a Map vote is open is counted (map-vote.ts), and a sorry under a Team kill
+// limit takes the player's latest team kill back (team-kill-sorry.ts). Everything is sent in the
 // same look, through the lane the look already holds.
 //
 // What players type is theirs, read under the game's chat terms. So:
@@ -14,7 +15,8 @@
 //   - the worker holds no line between looks: only the number of the last one it read, and when
 //     each rule last answered whom. (A staff call's card waits a moment in the webhook's queue,
 //     in memory, until Discord takes it; while a map vote is open, its memory holds which number
-//     each voter chose, until it closes.)
+//     each voter chose, until it closes; a Team kill limit's holds how many team kills each player
+//     took back this match.)
 // The number of the last line is not always to be trusted (a worker that has just started or taken
 // over, a rule just switched on, a server back from an outage or a restart, a game that numbers
 // from the start again, a read that came late, a page so full that it is a backlog): then the place
@@ -60,13 +62,19 @@ import {
 	type ChatRule,
 	type ChatRuleState,
 	type ChatTracks,
-	type ChatWait
+	type ChatWait,
+	type RotationVars
 } from './chat-rules';
+import { chatNamesFor } from './chat-names';
+import { NO_CHAT_NAMES, type ChatNames } from '$lib/chat-names';
 import { notifyStaffCall } from './webhook-delivery';
+import { saySorry, sorryVars } from './team-kill-sorry';
+import type { TeamKillConfig } from './trigger-rules';
 import {
 	castBallot,
 	forgetVotes,
 	noteChatRead,
+	rotationGeneration,
 	voteWantsChat,
 	type MapVoteConfig
 } from './map-vote';
@@ -111,6 +119,8 @@ const ROTATION_TTL_MS = 60_000;
 const TOP_TTL_MS = 60_000;
 /** An organisation's board, as `{org_rank}` places players on it, is read at most this often. */
 const ORG_LADDER_TTL_MS = 60_000;
+/** An organisation's names in chat, as `{next_weather}` and `{next_mode}` say them, as often. */
+const ORG_NAMES_TTL_MS = 60_000;
 const RANK_TTL_MS = 5 * 60_000;
 
 /** What a reply said to everyone calls a player in anonymous mode the game gave no other name. */
@@ -142,7 +152,8 @@ export interface ChatMemory {
 	counts: Map<string, { n: number; at: number; failed: string; calls: boolean }>;
 	flushedAt: number;
 	prunedAt: number;
-	rotation: { at: number; entries: Rotation['entries']; nextIndex: number } | null;
+	/** `gen`: the rules' rewrites of the rotation it was read after (rotationGeneration) */
+	rotation: { at: number; gen: number; entries: Rotation['entries']; nextIndex: number } | null;
 	top: { at: number; line: string } | null;
 	ranks: Map<string, { at: number; rank: string }>;
 }
@@ -173,6 +184,9 @@ const fresh = (now: number): ChatMemory => ({
  * waited on, not made twice); `ladder` resolves to null where the read failed.
  */
 const orgLadders = new Map<string, { at: number; ladder: Promise<KillsLadder | null> }>();
+/** Each organisation's names in chat, the same way: read at most once a minute, shared by its
+ *  servers; a read that failed leaves the game's names for its minute. */
+const orgNames = new Map<string, { at: number; names: Promise<ChatNames> }>();
 
 /** Forgets the chat memory of one server (gone from the worker), or of every server (a new period
  *  of ownership: another worker may have read on since). */
@@ -181,6 +195,7 @@ export function forgetChat(serverId?: string): void {
 	else {
 		memories.clear();
 		orgLadders.clear();
+		orgNames.clear();
 	}
 }
 
@@ -206,6 +221,9 @@ export interface ChatLook {
 	rows: readonly TriggerRow[];
 	/** the server's organisation is suspended: its people cannot see or change the rules */
 	suspended: boolean;
+	/** the match row the server's last match boundary closed, null for none known: a sorry's record
+	 *  of it or an earlier one is the last match's (team-kill-sorry.ts) */
+	closedMatch?: number | null;
 	/** how often the worker looks at the server as it stands (ms): a read comes no sooner */
 	everyMs: number;
 	client: WardogsClient;
@@ -443,10 +461,16 @@ async function tellWait(
 					.update(triggers)
 					.set({
 						state: { wait } satisfies ChatRuleState,
-						lastResult:
-							wait || before.get(rule.id)
-								? CHAT_WAIT_WORDS[wait]
-								: sql`case when ${triggers.lastResult} like ${WAITING + '%'} then ${CHAT_WAIT_WORDS['']} else ${triggers.lastResult} end`
+						// a Team kill limit's last result is its whispers' and kicks': its row shows the wait
+						// from the state alone
+						...(rule.kind === 'team_kill'
+							? {}
+							: {
+									lastResult:
+										wait || before.get(rule.id)
+											? CHAT_WAIT_WORDS[wait]
+											: sql`case when ${triggers.lastResult} like ${WAITING + '%'} then ${CHAT_WAIT_WORDS['']} else ${triggers.lastResult} end`
+								})
 					})
 					.where(eq(triggers.id, rule.id));
 		});
@@ -522,7 +546,9 @@ async function perform(
 				retryAfterMs = err.retryAfterMs || 5000;
 			// no answer, or the game's own failure: the next send would wait as long for the same
 			else if (!(err instanceof GameError) || err.status >= 500) stopped = true;
-			tally(rule).failed = sendRefusal(err);
+			const why = sendRefusal(err);
+			// a Team kill limit's row tells of its whispers and kicks, not of a sorry's whisper back
+			if (rule.kind !== 'team_kill') tally(rule).failed = why;
 			return false;
 		}
 	};
@@ -532,12 +558,44 @@ async function perform(
 			: Promise.resolve(false);
 	/** callers whose call reached nobody in this look, by rule and SteamID */
 	const unheard = new Set<string>();
+	/** A sorry under a Team kill limit: its team kill taken back, if it can be, and the player told. */
+	const sorry = async (
+		rule: ChatRule,
+		cfg: TeamKillConfig,
+		line: ChatAct['line'],
+		ack: boolean
+	): Promise<void> => {
+		const steamId = line.steamId;
+		const r = saySorry(server.id, rule.id, cfg, steamId, now, look.closedMatch ?? null);
+		const text = r.taken ? cfg.sorryReply : cfg.sorryRefused;
+		if (!ack || !text || retryAfterMs || stopped) return;
+		const p = listed.get(steamId);
+		const player = {
+			name: p?.name || line.name || steamId,
+			steamId,
+			faction: p?.faction ?? null,
+			ping: p?.ping
+		};
+		const stats = statsOf(await statsFor(read, [{ steamId, text }]), steamId);
+		// sent here and recorded nowhere, so it may say what the player has left
+		const vars = messageVars(base, player, stats, {
+			...sorryVars(cfg, r.left),
+			victim: r.taken?.victim ?? UNKNOWN,
+			count: r.count ?? UNKNOWN
+		});
+		await whisper(rule, steamId, renderTemplate(text, vars, MAX_CHAT).trim());
+	};
 
 	for (const act of acts) {
 		if (!isOwner()) break;
 		// A vote is counted in this process's memory, until the vote closes, and sent nowhere.
 		if (act.type === 'vote') {
 			castBallot(server.id, act.rule.id, act.line.steamId, act.option, now);
+			continue;
+		}
+		// A sorry counts whether or not the game takes the whisper back: the player said it.
+		if (act.type === 'sorry') {
+			await sorry(act.rule, act.cfg, act.line, act.ack);
 			continue;
 		}
 		// The game is taking no more messages in this look: what is left unanswered stays so. A call
@@ -676,7 +734,20 @@ async function ownVars(
 	if (uses.has('commands')) own.commands = commandsLine(listedWords(rules));
 	if (uses.has('teams'))
 		own.teams = teamsLine(look.players, look.status?.scores.map((f) => f.name) ?? []);
-	if (uses.has('next_map') || uses.has('rotation')) Object.assign(own, await rotationOf(look, mem));
+	if (
+		uses.has('next_map') ||
+		uses.has('rotation') ||
+		uses.has('next_weather') ||
+		uses.has('next_mode')
+	) {
+		// the organisation's names, read only for a reply that says a weather or a mode, while the
+		// rotation is read
+		const names =
+			uses.has('next_weather') || uses.has('next_mode')
+				? namesOf(env, look.server.orgId, look.now)
+				: Promise.resolve(NO_CHAT_NAMES);
+		Object.assign(own, await rotationOf(look, mem, names));
+	}
 	if (uses.has('rank')) own.rank = steamId ? await rankFor(env, look, mem, steamId) : UNKNOWN;
 	// Across the organisation, only in a whisper: said to everyone it is no placeholder (keptVars),
 	// so it is not worked out either.
@@ -686,29 +757,32 @@ async function ownVars(
 	return own;
 }
 
-/** The server's rotation, read from the game at most once a minute and only for a reply that
- *  names it; what is up next comes with every status look. */
+/** The server's rotation, read from the game at most once a minute (and again once a rule has
+ *  rewritten it) and only for a reply that names it; what is up next comes with every status look. */
 async function rotationOf(
 	look: ChatLook,
-	mem: ChatMemory
-): Promise<{ next_map: string; rotation: string }> {
+	mem: ChatMemory,
+	names: Promise<ChatNames>
+): Promise<RotationVars> {
 	const { now } = look;
-	if (!mem.rotation || now - mem.rotation.at >= ROTATION_TTL_MS) {
+	const gen = rotationGeneration(look.server.id);
+	if (!mem.rotation || now - mem.rotation.at >= ROTATION_TTL_MS || mem.rotation.gen !== gen) {
 		try {
 			const r = (await ACTIONS.rotation.run(look.client, {})) as Rotation;
-			mem.rotation = { at: now, entries: r.entries, nextIndex: r.nextIndex };
+			mem.rotation = { at: now, gen, entries: r.entries, nextIndex: r.nextIndex };
 		} catch (err) {
 			if (err instanceof LostOwnership) throw err;
 			// what was read before stands another minute; with nothing read, the names are unknown
 			mem.rotation = {
 				at: now,
+				gen,
 				entries: mem.rotation?.entries ?? [],
 				nextIndex: mem.rotation?.nextIndex ?? -1
 			};
 		}
 	}
 	const next = look.status && look.status.rotationNext >= 0 ? look.status.rotationNext : -1;
-	return rotationVars(mem.rotation.entries, next >= 0 ? next : mem.rotation.nextIndex);
+	return rotationVars(mem.rotation.entries, next >= 0 ? next : mem.rotation.nextIndex, await names);
 }
 
 /** The player's place on this server's all-time board by kills; "unranked" under its playtime floor. */
@@ -776,10 +850,27 @@ function orgLadder(env: Env, orgId: string, now: number): Promise<KillsLadder | 
 	return ladder;
 }
 
-/** Ladders nobody asked for in their minute go: read again when next asked for. */
+/** The organisation's names in chat, read at most once a minute; what was read, or the game's
+ *  after a read that failed, stands that long. */
+function namesOf(env: Env, orgId: string, now: number): Promise<ChatNames> {
+	const had = orgNames.get(orgId);
+	if (had && now - had.at < ORG_NAMES_TTL_MS) return had.names;
+	const names = chatNamesFor(env, orgId).catch((err) => {
+		console.warn(`[warcon] chat rules, the names in chat of organisation ${orgId}:`, forLog(err));
+		return NO_CHAT_NAMES;
+	});
+	orgNames.set(orgId, { at: now, names });
+	return names;
+}
+
+/** The names of an organisation's servers, for the tests. */
+export const orgNamesOf = (orgId: string) => orgNames.get(orgId);
+
+/** Ladders and names nobody asked for in their minute go: read again when next asked for. */
 function dropOldLadders(now: number): void {
 	for (const [orgId, e] of orgLadders)
 		if (now - e.at >= ORG_LADDER_TTL_MS) orgLadders.delete(orgId);
+	for (const [orgId, e] of orgNames) if (now - e.at >= ORG_NAMES_TTL_MS) orgNames.delete(orgId);
 }
 
 /** The first three of this server's all-time board by kills. */

@@ -92,8 +92,17 @@ export const MESSAGE_RULES: Readonly<Partial<Record<TriggerKind, MessageRule>>> 
 	ping_kick: { fields: ['reason'], own: [], player: true },
 	// how long the player has been idle, and the idle time the rule acts at (both whole minutes)
 	afk_watch: { fields: ['warnMessage', 'reason'], own: ['idle', 'limit'], player: true },
-	team_kill: { fields: ['warnMessage', 'kickReason'], own: ['victim', 'count'], player: true },
+	// the player the team kill was on, the killer's team kills this match; with sorry words, what to
+	// type ("!sorry"), how many a player may take back a match, how soon after a team kill a sorry
+	// counts, and (in the sorry's own whispers back only) what they have left
+	team_kill: {
+		fields: ['warnMessage', 'kickReason', 'sorryHint', 'sorryReply', 'sorryRefused'],
+		own: ['victim', 'count', 'command', 'sorries', 'seconds', 'left'],
+		player: true
+	},
 	two_teams: { fields: ['message'], own: ['team'], player: true },
+	// the side the player was moved back to, and the whole minutes before they may switch
+	switch_cooldown: { fields: ['message'], own: ['team', 'minutes'], player: true },
 	kill_distance: {
 		fields: ['reason'],
 		own: ['weapon', 'distance', 'count'],
@@ -113,11 +122,12 @@ export const MESSAGE_RULES: Readonly<Partial<Record<TriggerKind, MessageRule>>> 
 		kept: true
 	},
 	// a reply to a word a player typed in chat: this server's words, how many are on each side, the
-	// map up next and the maps in turn, the player's place on this server's board and its first three,
-	// and their place on the board of every server of the organisation
+	// map up next with its weather and game mode (as the organisation calls them) and the maps in
+	// turn, the player's place on this server's board and its first three, and their place on the
+	// board of every server of the organisation
 	chat_command: {
 		fields: ['replies'],
-		own: ['commands', 'teams', 'next_map', 'rotation', 'rank', 'top'],
+		own: ['commands', 'teams', 'next_map', 'next_weather', 'next_mode', 'rotation', 'rank', 'top'],
 		ownOrg: ['org_rank'],
 		player: true
 	},

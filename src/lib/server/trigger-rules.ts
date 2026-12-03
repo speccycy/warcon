@@ -7,6 +7,7 @@ import { validateNameFilter, type NameFilterConfig } from './name-filter';
 import { validateKillRate, type KillRateConfig } from './kill-rate';
 import { validateKillDistance, type KillDistanceConfig } from './kill-distance';
 import { validateTwoTeams, type TwoTeamsConfig } from './two-teams';
+import { validateSwitchCooldown, type SwitchCooldownConfig } from './switch-cooldown';
 import { validateAfkProtection, type AfkProtectionConfig } from './afk-protection';
 import { validateAfkWatch, type AfkWatchConfig } from './afk-watch';
 import { validateNameChange, type NameChangeConfig } from './name-change';
@@ -17,6 +18,7 @@ import { validateRestartSkip, type RestartSkipConfig } from './restart-skip';
 import { validateWeatherCycle, type WeatherCycleConfig } from './weather-cycle';
 import { validateDeathWhisper, type DeathWhisperConfig } from './death-whisper';
 import { validateMapVote, type MapVoteConfig } from './map-vote';
+import { validateSorry, type SorryConfig } from './team-kill-sorry';
 import {
 	validateChatCommand,
 	validateStaffCall,
@@ -60,7 +62,8 @@ export const TRIGGER_KINDS: TriggerKind[] = [
 	'death_whisper',
 	'chat_command',
 	'staff_call',
-	'map_vote'
+	'map_vote',
+	'switch_cooldown'
 ];
 export const TRIGGER_LABELS: Record<TriggerKind, string> = {
 	welcome: 'Welcome whisper',
@@ -88,7 +91,8 @@ export const TRIGGER_LABELS: Record<TriggerKind, string> = {
 	death_whisper: 'Death whisper',
 	chat_command: 'Chat command',
 	staff_call: 'Staff call',
-	map_vote: 'Map vote'
+	map_vote: 'Map vote',
+	switch_cooldown: 'Team switch cooldown'
 };
 
 export interface WelcomeConfig {
@@ -194,9 +198,10 @@ export interface RestartNoticeConfig {
  * from `warnAt` team kills on (0 = never), a kick at `kickAt` (0 = never). Team kills by a cause
  * in `notCounted` (feed tags, any case) are left out of the count and never acted on, and so are
  * crashes when it holds VEHICLE_CRASH; they stay team kills everywhere else. A rule saved before
- * the list existed has none and leaves out TEAM_KILL_NOT_COUNTED.
+ * the list existed has none and leaves out TEAM_KILL_NOT_COUNTED. With sorry words, a player takes
+ * a team kill back by saying sorry in chat (team-kill-sorry.ts); a rule saved before has none.
  */
-export interface TeamKillConfig {
+export interface TeamKillConfig extends Partial<SorryConfig> {
 	warnAt: number;
 	warnMessage: string;
 	kickAt: number;
@@ -249,6 +254,7 @@ export type TriggerConfig =
 	| NameFilterConfig
 	| KillRateConfig
 	| TwoTeamsConfig
+	| SwitchCooldownConfig
 	| KillDistanceConfig
 	| AfkProtectionConfig
 	| NameChangeConfig
@@ -406,7 +412,8 @@ export function validateConfig(kind: TriggerKind, raw: unknown): TriggerConfig {
 				notCounted:
 					c.notCounted === undefined || c.notCounted === null
 						? [...TEAM_KILL_NOT_COUNTED]
-						: causeTags(c.notCounted, 'cause', 'Id.Buildable.BarbedWire')
+						: causeTags(c.notCounted, 'cause', 'Id.Buildable.BarbedWire'),
+				...validateSorry(c)
 			};
 		}
 		case 'seed_reward': {
@@ -452,6 +459,8 @@ export function validateConfig(kind: TriggerKind, raw: unknown): TriggerConfig {
 			return validateKillRate(c);
 		case 'two_teams':
 			return validateTwoTeams(c);
+		case 'switch_cooldown':
+			return validateSwitchCooldown(c);
 		case 'kill_distance':
 			return validateKillDistance(c);
 		case 'afk_protection':

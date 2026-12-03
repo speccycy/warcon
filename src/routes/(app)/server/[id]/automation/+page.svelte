@@ -36,6 +36,7 @@
 	import { watchLive } from '$lib/live';
 	import { COMMAND_KINDS, FEED_KINDS, RULE_KINDS } from '$lib/rule-kinds';
 	import { MAP_VOTE_DEFAULTS, MAP_VOTE_LIMITS, MAP_VOTE_MENU_TOKEN } from '$lib/map-vote';
+	import { SWITCH_COOLDOWN_DEFAULTS, SWITCH_COOLDOWN_MAX } from '$lib/switch-cooldown';
 	import { DEFAULT_SCORE_CAP } from '$lib/match';
 	import {
 		COMMAND_PREFIX,
@@ -44,6 +45,8 @@
 		MAX_COMMAND_REPLIES,
 		MAX_COMMAND_WORD,
 		MAX_STAFF_WORDS,
+		SORRY_DEFAULTS,
+		SORRY_LIMITS,
 		STAFF_CALL_DEFAULTS
 	} from '$lib/chat-commands';
 	import RulePicker from '$lib/components/RulePicker.svelte';
@@ -273,7 +276,9 @@
 														? 'vote'
 														: action === 'map_vote'
 															? 'next map'
-															: action;
+															: action === 'switch_back'
+																? 'move back'
+																: action;
 	const label = (kind: TriggerKind) => KINDS.find((k) => k.kind === kind)?.label ?? kind;
 	const blurb = (kind: TriggerKind) => KINDS.find((k) => k.kind === kind)?.blurb ?? '';
 	/** Why a kind cannot run on this server yet, or '' when it can. */
@@ -342,6 +347,10 @@
 				return canConfig
 					? ''
 					: 'Saving needs the Config & settings capability as well as Automation: the rule writes the server name in the config document.';
+			case 'switch_cooldown':
+				return canMove
+					? ''
+					: 'Saving needs the Move capability as well as Automation: the rule moves players back to their team.';
 			default:
 				return '';
 		}
@@ -360,7 +369,14 @@
 	let canChat = $derived(can(data.server.caps, 'chat.send'));
 	/** a chat rule has the panel read what players type, which is for those who may read it */
 	let canReadChat = $derived(can(data.server.caps, 'chat.read'));
+	/** Why a Team kill limit's sorry cannot be switched on here, '' when it can: it reads the chat. */
+	let sorryNeeds = $derived(
+		!data.features.chat ? 'needs Season 3 chat' : !canReadChat ? 'needs Read chat' : ''
+	);
+	let sorryCan = $derived(!sorryNeeds);
 	let canKill = $derived(can(data.server.caps, 'players.kill'));
+	/** a Team switch cooldown rule moves players back to their team */
+	let canMove = $derived(can(data.server.caps, 'players.move'));
 	let canBanHere = $derived(can(data.server.caps, 'bans.manage'));
 	/** a Rotation shuffle rule rewrites the rotation in the config document */
 	let canConfig = $derived(can(data.server.caps, 'config.apply'));
@@ -461,11 +477,13 @@
 							? 'Needs a Steam key'
 							: kind === 'seed_reward'
 								? 'Needs Reserved slots'
-								: kind === 'rotation_shuffle' || kind === 'live_name'
-									? 'Needs Config & settings'
-									: kind === 'empty_reset' || kind === 'restart_skip' || kind === 'weather_cycle'
-										? 'Needs Match control'
-										: '';
+								: kind === 'switch_cooldown'
+									? 'Needs Move'
+									: kind === 'rotation_shuffle' || kind === 'live_name'
+										? 'Needs Config & settings'
+										: kind === 'empty_reset' || kind === 'restart_skip' || kind === 'weather_cycle'
+											? 'Needs Match control'
+											: '';
 	/** A Bounty rule's texts until they are written: a slot is named, an announcement-only rule asks. */
 	const bountyTexts = (reward: 'slot' | 'none') =>
 		reward === 'slot'
@@ -609,6 +627,14 @@
 		kickAt: number;
 		kickReason: string;
 		notCounted: string[];
+		/** a Team kill limit lets players take a team kill back by saying sorry in chat */
+		sorryOn: boolean;
+		sorryWords: string;
+		sorryPerMatch: number;
+		sorrySeconds: number;
+		sorryHint: string;
+		sorryReply: string;
+		sorryRefused: string;
 		lowAt: number;
 		untilFull: boolean;
 		fullAt: number | null;
@@ -632,6 +658,9 @@
 		maxKills: number;
 		headshotPct: number;
 		headshotMinKills: number;
+		/** when a Team switch cooldown starts in each match, and the score it starts at */
+		cooldownFrom: 'start' | 'score' | 'time';
+		startScore: number;
 		closedFaction: string;
 		teamNames: Record<string, string>;
 		balance: boolean;
@@ -834,9 +863,11 @@
 							? 'Thanks for seeding {server}, {name}: you have a reserved slot until {until}.'
 							: kind === 'two_teams'
 								? 'You have been placed on {team}.'
-								: kind === 'afk_protection'
-									? 'Seeding: everyone was respawned so the idle kick spares you. {players} of {goal} on.'
-									: 'Welcome to {server}, {name}! Read the rules with /rules.'
+								: kind === 'switch_cooldown'
+									? SWITCH_COOLDOWN_DEFAULTS.message
+									: kind === 'afk_protection'
+										? 'Seeding: everyone was respawned so the idle kick spares you. {players} of {goal} on.'
+										: 'Welcome to {server}, {name}! Read the rules with /rules.'
 			),
 			onlyFirstVisit: b('onlyFirstVisit', false),
 			afterFaction: b('afterFaction', false),
@@ -858,7 +889,10 @@
 						: 1
 			),
 			maxPlayers: typeof c.maxPlayers === 'number' ? c.maxPlayers : null,
-			afterMinutes: n('afterMinutes', 20),
+			afterMinutes: n(
+				'afterMinutes',
+				kind === 'switch_cooldown' ? SWITCH_COOLDOWN_DEFAULTS.afterMinutes : 20
+			),
 			cooldownMinutes: n('cooldownMinutes', 30),
 			vacBans: b('vacBans', true),
 			gameBans: b('gameBans', false),
@@ -910,10 +944,28 @@
 			notCounted: Array.isArray(c.notCounted)
 				? [...(c.notCounted as string[])]
 				: [...TEAM_KILL_NOT_COUNTED],
+			// off until switched on: it reads the chat, which needs Read chat and the chat terms
+			sorryOn: Array.isArray(c.sorryWords) && c.sorryWords.length > 0,
+			sorryWords: (Array.isArray(c.sorryWords) && c.sorryWords.length
+				? (c.sorryWords as string[])
+				: SORRY_DEFAULTS.words
+			).join(' '),
+			sorryPerMatch: n('sorryPerMatch', SORRY_DEFAULTS.perMatch),
+			sorrySeconds: n('sorrySeconds', SORRY_DEFAULTS.seconds),
+			sorryHint: s('sorryHint', SORRY_DEFAULTS.hint),
+			sorryReply: s('sorryReply', SORRY_DEFAULTS.reply),
+			sorryRefused: s('sorryRefused', SORRY_DEFAULTS.refused),
 			lowAt: n('lowAt', 20),
 			untilFull: b('untilFull', true),
 			fullAt: typeof c.fullAt === 'number' ? c.fullAt : null,
-			minutes: n('minutes', kind === 'afk_watch' ? 15 : 60),
+			minutes: n(
+				'minutes',
+				kind === 'afk_watch'
+					? 15
+					: kind === 'switch_cooldown'
+						? SWITCH_COOLDOWN_DEFAULTS.minutes
+						: 60
+			),
 			// a new AFK watch rule warns first
 			warnMinutes: n('warnMinutes', 10),
 			windowDays: n('windowDays', 7),
@@ -940,6 +992,8 @@
 			maxKills: n('maxKills', 25),
 			headshotPct: n('headshotPct', 70),
 			headshotMinKills: n('headshotMinKills', 15),
+			cooldownFrom: c.from === 'score' || c.from === 'time' ? c.from : 'start',
+			startScore: n('score', SWITCH_COOLDOWN_DEFAULTS.score),
 			closedFaction: s('closedFaction', ''),
 			teamNames:
 				c.names && typeof c.names === 'object' ? { ...(c.names as Record<string, string>) } : {},
@@ -1145,7 +1199,15 @@
 					warnMessage: f.warnMessage,
 					kickAt: Number(f.kickAt),
 					kickReason: f.kickReason,
-					notCounted: f.notCounted
+					notCounted: f.notCounted,
+					// no words is no sorry; the rest is kept for when it is switched on again
+					// ticked with the box left empty, it says sorry with the usual words
+					sorryWords: f.sorryOn ? f.sorryWords.trim() || SORRY_DEFAULTS.words.join(' ') : '',
+					sorryPerMatch: Number(f.sorryPerMatch),
+					sorrySeconds: Number(f.sorrySeconds),
+					sorryHint: f.sorryHint,
+					sorryReply: f.sorryReply,
+					sorryRefused: f.sorryRefused
 				};
 			case 'kill_rate':
 				return {
@@ -1180,6 +1242,15 @@
 					clans: f.clans,
 					exempt: f.exempt.split(/[\s,]+/).filter(Boolean),
 					watchOnly: f.watchOnly
+				};
+			case 'switch_cooldown':
+				return {
+					from: f.cooldownFrom,
+					score: Number(f.startScore),
+					afterMinutes: Number(f.afterMinutes),
+					minutes: Number(f.minutes),
+					message: f.message,
+					exempt: f.exempt.split(/[\s,]+/).filter(Boolean)
 				};
 			case 'afk_protection':
 				return {
@@ -1303,7 +1374,7 @@
 			label: 'Next map',
 			command: 'next',
 			aliases: 'maps',
-			replies: 'Up next: {next_map}. In rotation: {rotation}',
+			replies: 'Up next: {next_map}, {next_weather}, {next_mode}. In rotation: {rotation}',
 			cooldown: 10
 		},
 		{
@@ -1534,6 +1605,7 @@
 				const left = Array.isArray(c.notCounted)
 					? (c.notCounted as string[])
 					: TEAM_KILL_NOT_COUNTED;
+				const sorry = Array.isArray(c.sorryWords) ? (c.sorryWords as string[]) : [];
 				return [
 					c.warnAt ? `whisper from ${c.warnAt} team kill${c.warnAt === 1 ? '' : 's'}` : '',
 					c.kickAt ? `kick at ${c.kickAt}` : '',
@@ -1542,7 +1614,10 @@
 						? `${left.length} causes not counted`
 						: left.length
 							? `${left.map((x) => notCountedLabel(x)).join(', ')} not counted`
-							: ''
+							: '',
+					sorry.length
+						? `${COMMAND_PREFIX}${sorry[0]} takes one back within ${c.sorrySeconds} s, ${c.sorryPerMatch} a match`
+						: ''
 				]
 					.filter(Boolean)
 					.join(' · ');
@@ -1586,6 +1661,22 @@
 					c.balance ? `sides within ${c.gap ?? 3}${c.clans ? ', clans together' : ''}` : '',
 					exempt ? `${exempt} never moved` : '',
 					names.length ? names.join(', ') : '',
+					c.message ? 'with a whisper' : ''
+				]
+					.filter(Boolean)
+					.join(' · ');
+			}
+			case 'switch_cooldown': {
+				const exempt = Array.isArray(c.exempt) ? c.exempt.length : 0;
+				return [
+					`${c.minutes} min on a side before a switch`,
+					c.from === 'score'
+						? `once a side reaches ${c.score}`
+						: c.from === 'time'
+							? `after minute ${c.afterMinutes} of a match`
+							: 'from the start of a match',
+					'a switch sooner is moved back',
+					exempt ? `${exempt} never moved` : '',
 					c.message ? 'with a whisper' : ''
 				]
 					.filter(Boolean)
@@ -1676,13 +1767,27 @@
 		failing: 'the chat cannot be read right now; votes open again once it can'
 	} as const;
 	const voteWait = (t: TriggerView): keyof typeof VOTE_WAITS | '' =>
-		t.kind !== 'map_vote' || !t.enabled
+		t.kind !== 'map_vote' ? '' : chatWaitOf(t);
+	/** What a rule that reads the chat waits for, '' for nothing (or a rule that is off). */
+	const chatWaitOf = (t: TriggerView): keyof typeof VOTE_WAITS | '' =>
+		!t.enabled
 			? ''
 			: !data.features.chat
 				? 'build'
 				: t.chatWait === 'terms' || t.chatWait === 'failing' || t.chatWait === 'build'
 					? t.chatWait
 					: '';
+	/** What a Team kill limit's sorry waits for: the rule whispers and kicks all the same. */
+	const SORRY_WAITS = {
+		...VOTE_WAITS,
+		failing: 'the chat cannot be read right now; a sorry counts again once it can'
+	} as const;
+	const sorryWait = (t: TriggerView): keyof typeof VOTE_WAITS | '' =>
+		t.kind === 'team_kill' &&
+		Array.isArray(t.config.sorryWords) &&
+		(t.config.sorryWords as string[]).length > 0
+			? chatWaitOf(t)
+			: '';
 </script>
 
 <!-- The tab's two lists, as links: the address says which one shows. The link followed keeps the
@@ -1935,6 +2040,13 @@
 									· {needs(t.kind)}{/if}
 							{/if}
 						</div>
+						{#if sorryWait(t)}
+							<div class="mt-0.5 text-[12px] text-warn">
+								{COMMAND_PREFIX}{(t.config.sorryWords as string[])[0]} waits: {SORRY_WAITS[
+									sorryWait(t) || 'failing'
+								]}
+							</div>
+						{/if}
 					{/if}
 				</div>
 				{#if admin}
@@ -1997,6 +2109,21 @@
 	{/each}
 </div>
 
+{#snippet chatNamesNote()}
+	<p class="note">
+		Weather, game mode and modifiers are said in the game's English unless the owners of
+		{data.server.orgName} give them names of their own,
+		{#if data.server.manager}
+			under <a
+				class="text-accent hover:underline"
+				href="/orgs/{encodeURIComponent(data.server.orgId)}/messages">Names in chat</a
+			> on the organisation's Messages tab.
+		{:else}
+			under Names in chat on the organisation's Messages tab.
+		{/if}
+	</p>
+{/snippet}
+
 {#snippet placeholders(kind: TriggerKind, texts: string[], said: boolean = false)}
 	{@const odd = unfilled(texts, kind, said)}
 	<div class="space-y-1 text-[12px] text-mist-600">
@@ -2055,7 +2182,7 @@
 				>
 				name{r.fires === 1 ? '' : 's'}</span
 			>
-		{:else if r.kind === 'afk_watch'}
+		{:else if r.kind === 'afk_watch' || r.kind === 'switch_cooldown'}
 			<span>Nothing to replay</span>
 		{:else if r.kind === 'chat_command' || r.kind === 'staff_call'}
 			<span>What it would send</span>
@@ -3266,6 +3393,106 @@
 						{/if}
 						One rule per server.
 					</p>
+				{:else if f.kind === 'switch_cooldown'}
+					<fieldset class="space-y-2 text-[13px]">
+						<legend class="field-label">Cooldown</legend>
+						<div class="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+							A player stays on a side for
+							<input
+								class="input w-20 text-right"
+								type="number"
+								min="1"
+								max={SWITCH_COOLDOWN_MAX.minutes}
+								bind:value={f.minutes}
+								aria-label="Stays on a side for, minutes"
+								required
+							/>
+							minutes before they may switch
+						</div>
+						<p class="text-[12px] text-mist-600">
+							Counted from when they took the side, or from when the cooldown starts if that is
+							later. A switch sooner is moved back. A player's first pick in a match is no switch.
+						</p>
+					</fieldset>
+					<fieldset class="space-y-1.5 text-[13px]">
+						<legend class="field-label">Starts in each match</legend>
+						<label class="flex items-center gap-2"
+							><input type="radio" value="start" bind:group={f.cooldownFrom} /> From the start</label
+						>
+						<div class="flex flex-wrap items-center gap-2">
+							<label class="flex items-center gap-2"
+								><input type="radio" value="score" bind:group={f.cooldownFrom} /> Once a side reaches</label
+							>
+							<input
+								class="input w-20 text-right"
+								type="number"
+								min="1"
+								max={SWITCH_COOLDOWN_MAX.score}
+								bind:value={f.startScore}
+								aria-label="Starts once a side reaches, points"
+								disabled={f.cooldownFrom !== 'score'}
+								required={f.cooldownFrom === 'score'}
+							/>
+							points
+						</div>
+						<div class="flex flex-wrap items-center gap-2">
+							<label class="flex items-center gap-2"
+								><input type="radio" value="time" bind:group={f.cooldownFrom} /> After</label
+							>
+							<input
+								class="input w-20 text-right"
+								type="number"
+								min="1"
+								max={SWITCH_COOLDOWN_MAX.afterMinutes}
+								bind:value={f.afterMinutes}
+								aria-label="Starts after, minutes of the match"
+								disabled={f.cooldownFrom !== 'time'}
+								required={f.cooldownFrom === 'time'}
+							/>
+							minutes of the match
+						</div>
+						<p class="text-[12px] text-mist-600">
+							Until then players switch freely; once it starts, it holds until the match ends. A
+							match's minutes count from when the panel saw it begin, as on the Matches tab, or from
+							the game's last restart if that is later. To let everyone switch freely, switch the
+							rule off.
+						</p>
+					</fieldset>
+					<fieldset class="space-y-2">
+						<legend class="field-label">Whisper with the move back (optional)</legend>
+						<input
+							class="input"
+							type="text"
+							bind:value={f.message}
+							maxlength={MAX_CHAT}
+							aria-label="Whisper with the move back"
+						/>
+						{@render placeholders('switch_cooldown', [f.message])}
+						<p class="text-[12px] text-mist-600">
+							{'{team}'} is the side they are back on, {'{minutes}'} the minutes before they may switch.
+							Empty sends nothing.
+						</p>
+					</fieldset>
+					<fieldset class="space-y-2">
+						<legend class="field-label">Never move (optional)</legend>
+						<textarea
+							class="input font-mono text-[12.5px]"
+							rows="3"
+							data-plain
+							bind:value={f.exempt}
+							aria-label="SteamIDs never moved, one per line"
+							placeholder="SteamID64, one per line"></textarea>
+						<p class="text-[12px] text-mist-600">
+							Staff who switch sides themselves. Up to {SWITCH_COOLDOWN_MAX.exempt}. A move made
+							from the Players tab, or by a Team balance rule, is never moved back.
+						</p>
+					</fieldset>
+					<p class="note">
+						Moves back go out a few at a time as the player list refreshes, without killing the
+						player. A player who keeps switching is moved back every time; one moved back three
+						times in ten minutes without staying is left where they are. A new match starts everyone
+						over. One rule per server.
+					</p>
 				{:else if f.kind === 'team_kill'}
 					<fieldset class="space-y-2">
 						<legend class="field-label">Whisper</legend>
@@ -3313,7 +3540,98 @@
 							disabled={!Number(f.kickAt)}
 						/>
 					</fieldset>
-					{@render placeholders('team_kill', [f.warnMessage, f.kickReason])}
+					<fieldset class="space-y-2">
+						<legend class="field-label">Say sorry</legend>
+						<label class="flex items-center gap-2 text-[13px] {sorryCan ? '' : 'text-mist-600'}"
+							><input type="checkbox" bind:checked={f.sorryOn} disabled={!sorryCan && !f.sorryOn} />
+							Players take a team kill back by saying sorry in chat{#if !sorryCan}
+								<span class="text-mist-600">· {sorryNeeds}</span>{/if}</label
+						>
+						{#if f.sorryOn}
+							<div class="space-y-2">
+								<label class="block"
+									><span class="field-label">Words</span><input
+										class="input font-mono"
+										type="text"
+										data-plain
+										bind:value={f.sorryWords}
+										placeholder="sorry sry"
+										autocapitalize="off"
+										spellcheck="false"
+									/>
+									<span class="mt-1 block text-[12px] text-mist-600"
+										>{COMMAND_PREFIX}sorry · up to {SORRY_LIMITS.words} words, letters and digits</span
+									></label
+								>
+								<div class="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[13px]">
+									Up to
+									<input
+										class="input w-16 text-right"
+										type="number"
+										min={SORRY_LIMITS.perMatch.min}
+										max={SORRY_LIMITS.perMatch.max}
+										bind:value={f.sorryPerMatch}
+										aria-label="Team kills taken back a match, at most"
+										required
+									/>
+									a match, within
+									<input
+										class="input w-20 text-right"
+										type="number"
+										min={SORRY_LIMITS.seconds.min}
+										max={SORRY_LIMITS.seconds.max}
+										bind:value={f.sorrySeconds}
+										aria-label="Seconds after the team kill"
+										required
+									/>
+									s of the team kill
+								</div>
+							</div>
+							<label class="block"
+								><span class="field-label">Tell them at each team kill, blank for none</span><input
+									class="input"
+									type="text"
+									bind:value={f.sorryHint}
+									maxlength={MAX_CHAT}
+								/>
+								<span class="mt-1 block text-[12px] text-mist-600"
+									>Alone below the whisper's count, after the whisper from it (one message where
+									both fit), never with the kick. Left off the whisper when that already names {'{command}'}
+									or a sorry word.</span
+								></label
+							>
+							<label class="block"
+								><span class="field-label">Whisper when one is taken back, blank for none</span
+								><input
+									class="input"
+									type="text"
+									bind:value={f.sorryReply}
+									maxlength={MAX_CHAT}
+								/></label
+							>
+							<label class="block"
+								><span class="field-label"
+									>Whisper when none is (too late, or none left), blank for none</span
+								><input
+									class="input"
+									type="text"
+									bind:value={f.sorryRefused}
+									maxlength={MAX_CHAT}
+								/></label
+							>
+							{#if !canChat && (f.sorryHint.trim() || f.sorryReply.trim() || f.sorryRefused.trim())}
+								<p class="text-[12px] text-warn">
+									These whispers need Chat, which your role does not have: leave all three blank.
+								</p>
+							{/if}
+						{/if}
+					</fieldset>
+					{@render placeholders(
+						'team_kill',
+						f.sorryOn
+							? [f.warnMessage, f.kickReason, f.sorryHint, f.sorryReply, f.sorryRefused]
+							: [f.warnMessage, f.kickReason]
+					)}
 					<fieldset class="space-y-1.5 text-[13px]">
 						<legend class="field-label">Not counted</legend>
 						<div class="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
@@ -3334,7 +3652,26 @@
 					</fieldset>
 					<p class="note">
 						Team kills come from the game's kill feed and are counted per player within each match.
+						{'{count}'} is all of them, those taken back with a sorry too. {'{command}'} is what to type
+						to say sorry, {'{sorries}'} how many a player may take back a match and
+						{'{seconds}'} how soon after a team kill a sorry counts. {'{left}'}, what they have left
+						this match, is said only in the two whispers back; anywhere else it would be kept with
+						the whisper or kick, and say they had said sorry.
 					</p>
+					{#if f.sorryOn}
+						<p class="note">
+							A sorry takes back the player's latest team kill this rule counts, if it came in
+							within the seconds above: for the rest of the match it brings them no nearer the
+							whisper or the kick. A team kill that reaches the kick kicks at once, and no sorry
+							takes it back. One typed before the team kill reaches the panel (the feed sends every
+							couple of seconds) finds nothing to take back. Taken back or not, it stays a team kill
+							everywhere else (Kills tab, match pages, Discord). Nothing a player types is kept, and
+							nothing kept says who said sorry: the panel remembers only how many each player took
+							back this match, in the worker's memory. A worker restart mid-match forgets that, and
+							every team kill of the match counts again. The sorry words are the server's: no Chat
+							command can answer them.
+						</p>
+					{/if}
 				{:else if f.kind === 'kill_rate'}
 					<fieldset class="space-y-1.5 text-[13px]">
 						<legend class="field-label">Flag a player at</legend>
@@ -3955,14 +4292,17 @@
 						a word is letters and digits, up to {MAX_COMMAND_WORD}, with up to
 						{MAX_COMMAND_ALIASES} others. Nothing after the word is repeated back, so a command cannot
 						make the server say a player's words. {'{commands}'} lists this server's words,
-						{'{teams}'} the players on each side, {'{next_map}'} and {'{rotation}'} come from the server's
-						rotation, {'{rank}'} and {'{top}'} from its all-time board by kills, {'{org_rank}'} from that
-						board over every server of the organisation (in a whisper only, as the org-wide stats). Said
-						to everyone, a player in anonymous mode goes by the name the other players see, and their
-						SteamID, ping, stats and rank are left out. A name is one a player chose, said in the server's
-						voice whenever they ask, so leave {'{name}'} out of a broadcast or keep such names off with
-						the Name filter. A player gets six answers a minute at most.
+						{'{teams}'} the players on each side, {'{next_map}'}, {'{next_weather}'}, {'{next_mode}'}
+						(its modifiers, or King of the Hill where it has none) and {'{rotation}'} come from the server's
+						rotation,
+						{'{rank}'} and {'{top}'} from its all-time board by kills, {'{org_rank}'} from that board
+						over every server of the organisation (in a whisper only, as the org-wide stats). Said to
+						everyone, a player in anonymous mode goes by the name the other players see, and their SteamID,
+						ping, stats and rank are left out. A name is one a player chose, said in the server's voice
+						whenever they ask, so leave {'{name}'} out of a broadcast or keep such names off with the
+						Name filter. A player gets six answers a minute at most.
 					</p>
+					{@render chatNamesNote()}
 					<p class="note">
 						Nothing a player types is kept: not the lines that are no command, and not who used this
 						one. The rule's row only counts how often it answered.
@@ -4198,6 +4538,7 @@
 						swaps places with the entry the server had next in the config document, so the rotation must
 						be on and Ordered.
 					</p>
+					{@render chatNamesNote()}
 					<p class="note">
 						The panel reads the chat for this rule only around its vote, from five points short of
 						its score until the vote closes, and keeps nothing of it: who voted for which map is
