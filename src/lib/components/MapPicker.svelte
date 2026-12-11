@@ -3,12 +3,15 @@
 	import { rconGet, errorMessage } from '$lib/api';
 	import { toast } from '$lib/toast.svelte';
 	import {
+		experiencesOn,
 		expLabel,
 		isMod,
 		lightingLabel,
 		lightingsOn,
+		mapId,
 		mapLabel,
 		modifierChoices,
+		sameMap,
 		zoneLabel
 	} from '$lib/format';
 	import MapArt from './MapArt.svelte';
@@ -47,25 +50,30 @@
 		const my = ++seq;
 		const m = map;
 		fitLighting();
-		let exps: CatalogItem[] = [];
-		let alts: { tag: string; display: string }[] = [];
-		let read = true;
-		try {
-			[exps, alts] = await Promise.all([
-				rconGet<{ experiences: CatalogItem[] }>(serverId, 'experiences', { map: m }).then(
-					(d) => d.experiences
-				),
-				rconGet<{ alternators: { tag: string; display: string }[] }>(serverId, 'alternators', {
-					map: m
-				})
-					.then((d) => d.alternators)
-					.catch(() => [])
-			]);
-		} catch (err) {
-			read = false;
-			toast(errorMessage(err), 'err');
-		}
+		// A failed read leaves the picker on the server's whole list, which the page has already: an
+		// empty one would send, or save in a rule, a map with no game mode.
+		let failure = '';
+		let [exps, alts] = await Promise.all([
+			rconGet<{ experiences: CatalogItem[] }>(serverId, 'experiences', { map: m }).then(
+				(d) => d.experiences,
+				(err) => {
+					failure = errorMessage(err);
+					return experiencesOn(m, catalog.experiences);
+				}
+			),
+			rconGet<{ alternators: { tag: string; display: string }[] }>(serverId, 'alternators', {
+				map: m
+			}).then(
+				(d) => d.alternators,
+				() => []
+			)
+		]);
 		if (my !== seq) return;
+		const read = !failure || exps.length > 0;
+		if (!read) toast(failure, 'err');
+		// The control zone of the entry being edited stays where the server lists none for its map.
+		if (!alts.length && keep?.zoneAlternator && sameMap(keep.map ?? '', m))
+			alts = [{ tag: keep.zoneAlternator, display: '' }];
 		modes = exps.filter((x) => !isMod(x.id));
 		// one box per modifier: a live server lists Limited Gear under two ids
 		modOptions = modifierChoices(exps, keep?.experiences);
@@ -93,7 +101,9 @@
 	}
 
 	export async function setFrom(entry: Partial<MapSelection>) {
-		if (entry.map && catalog.maps.some((m) => m.id === entry.map)) map = entry.map;
+		// a live status has the map's name, the catalog its id
+		const named = mapId(entry.map ?? '');
+		if (catalog.maps.some((m) => m.id === named)) map = named;
 		if (entry.lighting && catalog.lightings.some((l) => l.id === entry.lighting))
 			lighting = entry.lighting;
 		await loadMap(entry);

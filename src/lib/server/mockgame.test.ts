@@ -4,7 +4,8 @@ import { describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { drainMockFeed, mockHandle, MOCK_PASSWORD } from './mockgame';
 import { parseBatch } from './feed-core';
-import { isMod, takesLighting } from '../format';
+import { field } from './renamed';
+import { experiencesOn, isMod, takesLighting } from '../format';
 import { rotationFromText, rotationIntoText } from '../rotation-doc';
 import { S_STATE } from '../config-fields';
 import { WELCOME_KEYS, welcomeLinesFromText, welcomeLinesIntoText } from '../welcome-doc';
@@ -30,8 +31,13 @@ describe('the demo feed', () => {
 		expect(parsed.skipped).toBe(0);
 		expect(parsed.other + parsed.kills.length).toBe(events.length);
 		const leave = events.find((e) => e.type === 'player_left');
-		expect(leave?.playerSteamId).toBe(p.steamId);
-		expect(leave?.playerName).toBe(p.name);
+		// under the names 0.3.3 gives them
+		expect(leave?._aaaanjlbbgmjagieahpoe).toBe(p.steamId);
+		expect(leave?._aaaakjhjphiegpamaohgb).toBe(p.name);
+		expect(events.find((e) => e.type === 'match_ended')).toMatchObject({
+			_aaaaolclinegdefhiogij: expect.any(String),
+			_aaaandjgdakigcpjfodid: expect.any(Array)
+		});
 		expect(typeof leave?.players).toBe('number');
 		const states = events.filter((e) => e.type === 'match_state');
 		expect(states.map((e) => e.state)).toEqual([
@@ -75,10 +81,12 @@ describe('the demo game on Season 3', () => {
 		expect(all).toContain('KOTH_LimitedGear');
 		expect(all).toContain('LimitedGear');
 		for (const map of maps) {
-			const own = json(key, 'GET', `/v1/catalog/maps/${map.id}/experiences`)
-				.experiences as string[];
 			// one game mode, named for its place, and the three modifiers, Limited Gear under both
 			// the ids a live server lists it by
+			const own = experiencesOn(
+				map.id,
+				all.map((id) => ({ id }))
+			).map((e) => e.id);
 			expect(own.filter((id) => !isMod(id))).toHaveLength(1);
 			expect(own.filter(isMod).sort()).toEqual([
 				'KOTH_Hardcore',
@@ -86,12 +94,19 @@ describe('the demo game on Season 3', () => {
 				'KOTH_LimitedGear',
 				'LimitedGear'
 			]);
-			// each is in the list of them all
-			for (const id of own) expect(all).toContain(id);
+			// the list per map that builds before 0.3.3 gave, which the demo gives only as one of them
+			const path = `/v1/catalog/maps/${map.id}/experiences`;
+			expect(json(key, 'GET', path)).toMatchObject({
+				status: 404,
+				error: { code: 'not_found', message: 'No such endpoint.' }
+			});
+			process.env.MOCK_LIVE_BUILD = 'true';
+			try {
+				expect(json(key, 'GET', path).experiences.sort()).toEqual(own.sort());
+			} finally {
+				delete process.env.MOCK_LIVE_BUILD;
+			}
 		}
-		expect(json(key, 'GET', '/v1/catalog/maps/Russia/experiences').experiences).toContain(
-			'Moscow_KOTH_01'
-		);
 	});
 
 	test('travels to Sabatulo on a lighting it takes, and refuses one it does not', () => {
@@ -149,8 +164,16 @@ describe('the demo game on Season 3', () => {
 			text
 		);
 		expect(put.status).toBe(200);
-		const live = json(key, 'GET', '/v1/rotation').entries as { map: string; denied: boolean }[];
-		expect(live.map((e) => e.denied)).toEqual([false, false, false, true, true, true, true]);
+		const live = json(key, 'GET', '/v1/rotation').entries as object[];
+		expect(live.map((e) => field(e, 'denied'))).toEqual([
+			false,
+			false,
+			false,
+			true,
+			true,
+			true,
+			true
+		]);
 	});
 
 	test('an entry added through the live route is denied the same way, and never travelled to', () => {
@@ -166,9 +189,9 @@ describe('the demo game on Season 3', () => {
 		const live = json(key, 'GET', '/v1/rotation').entries as {
 			map: string;
 			lighting: string;
-			denied: boolean;
 		}[];
-		expect(live.filter((e) => e.map === 'Russia').map((e) => [e.lighting, e.denied])).toEqual([
+		const sabatulo = live.filter((e) => e.map === 'Russia');
+		expect(sabatulo.map((e) => [e.lighting, field(e, 'denied')])).toEqual([
 			['DayEarlyFog', true],
 			['DayLateRain', false]
 		]);
@@ -290,6 +313,95 @@ describe("the demo game's welcome popup", () => {
 		} finally {
 			if (before === undefined) delete process.env.MOCK_LIVE_BUILD;
 			else process.env.MOCK_LIVE_BUILD = before;
+		}
+	});
+});
+
+// 0.3.3 (2026-12-10): reserved slots have routes that take a list, and the capabilities document
+// describes every setting with its value (the official console's reference).
+describe('the demo game on 0.3.3', () => {
+	const ID = '76561198000000777';
+	const reserved = (key: string) =>
+		JSON.parse(call(key, 'GET', '/v1/reserved-slots').text).reservedSlots as string[];
+
+	test('sends the fields 0.3.3 renames under their new names; the build before it, under its own', () => {
+		const names = (path: string, rows: string) =>
+			Object.keys(JSON.parse(call(randomUUID(), 'GET', path).text)[rows][0]);
+		const renamed = [
+			['/v1/players', 'players', 'pingMs', '_aaaagfjdehlcehioijmaa'],
+			['/v1/status', 'factionScores', 'colorHex', '_aaaaimeaaldkoenigmkfe'],
+			['/v1/rotation', 'entries', 'denied', '_aaaahjfodjbhgoacomgnn'],
+			['/v1/bans', 'bans', 'bannedAtUtc', '_aaaalaikgjpgbfppcpnmn']
+		];
+		for (const [path, rows, own, scrambled] of renamed) {
+			const now = names(path, rows);
+			expect([path, now.includes(own), now.includes(scrambled)]).toEqual([path, false, true]);
+		}
+		process.env.MOCK_LIVE_BUILD = 'true';
+		try {
+			for (const [path, rows, own, scrambled] of renamed) {
+				const before = names(path, rows);
+				expect([path, before.includes(own), before.includes(scrambled)]).toEqual([
+					path,
+					true,
+					false
+				]);
+			}
+		} finally {
+			delete process.env.MOCK_LIVE_BUILD;
+		}
+	});
+
+	test('takes a list of reserved slots, and refuses the single steamId of before', () => {
+		const key = randomUUID();
+		const before = reserved(key);
+		const old = call(key, 'POST', '/v1/reserved-slots', { steamId: ID });
+		expect(old.status).toBe(400);
+		expect(JSON.parse(old.text).error).toEqual({
+			code: 'missing_input',
+			message: 'Error: playerIds is required.'
+		});
+		expect(reserved(key)).toEqual(before);
+		expect(call(key, 'POST', '/v1/reserved-slots', { playerIds: [ID, ID] }).status).toBe(200);
+		expect(reserved(key)).toEqual([...before, ID]);
+		expect(JSON.parse(call(key, 'GET', '/v1/config').text).text).toContain(ID);
+		// one that is there already is no refusal
+		expect(call(key, 'POST', '/v1/reserved-slots', { playerIds: [ID] }).status).toBe(200);
+		expect(call(key, 'POST', '/v1/reserved-slots/remove', { playerIds: [ID] }).status).toBe(200);
+		expect(reserved(key)).toEqual(before);
+	});
+
+	test('answers every read it lists and not the one the game took away, as either build', () => {
+		const doc = (key: string) => JSON.parse(call(key, 'GET', '/v1/capabilities').text);
+		const answers = (route: string) => {
+			const [method, path] = route.split(' ');
+			const res = call(randomUUID(), method, path.replace('{map}', 'Kavkazi'));
+			return !(res.status === 404 && JSON.parse(res.text).error?.message === 'No such endpoint.');
+		};
+		const PER_MAP = 'GET /v1/catalog/maps/{map}/experiences';
+		const REMOVE = 'POST /v1/reserved-slots/remove';
+		const check = (listed: string[]) => {
+			const reads = listed.filter((r) => r.startsWith('GET '));
+			expect(reads.length).toBeGreaterThan(12);
+			for (const r of [...reads, ...listed.filter((x) => x === REMOVE)])
+				expect([r, answers(r)]).toEqual([r, true]);
+			for (const r of [PER_MAP, REMOVE].filter((x) => !listed.includes(x)))
+				expect([r, answers(r)]).toEqual([r, false]);
+		};
+		const now = doc(randomUUID());
+		expect(now.routes).toContain(REMOVE);
+		expect(now.routes).not.toContain(PER_MAP);
+		expect(now.settings.length).toBeGreaterThan(0);
+		check(now.routes);
+		process.env.MOCK_LIVE_BUILD = 'true';
+		try {
+			const before = doc(randomUUID());
+			expect(before.routes).not.toContain(REMOVE);
+			expect(before.routes).toContain(PER_MAP);
+			expect(before.settings).toBeUndefined();
+			check(before.routes);
+		} finally {
+			delete process.env.MOCK_LIVE_BUILD;
 		}
 	});
 });

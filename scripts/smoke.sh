@@ -65,9 +65,15 @@ echo "== rcon reads"
 check status '"scores"' "$(req $J1 GET /api/servers/$SID/rcon/status)"
 check players '"players"' "$(req $J1 GET /api/servers/$SID/rcon/players)"
 check catalog '"lightings"' "$(req $J1 GET /api/servers/$SID/rcon/catalog)"
-check experiences-map 'Bakurani_KOTH_01' "$(req $J1 GET "/api/servers/$SID/rcon/experiences?map=Kavkazi")"
+# the demo lists game modes for each map only under MOCK_LIVE_BUILD, as builds before 0.3.3 did
+R=$(req $J1 GET "/api/servers/$SID/rcon/experiences?map=Kavkazi"); check experiences-map 'Bakurani_KOTH_01' "$R"
+check experiences-map-own '0' "$(echo "$R" | grep -cE 'Madrid|Detroit|Moscow')"
 check rotation '"nowIndex":0' "$(req $J1 GET /api/servers/$SID/rcon/rotation)"
-check capabilities '"changeTeam":true' "$(req $J1 GET /api/servers/$SID/rcon/capabilities)"
+R=$(req $J1 GET /api/servers/$SID/rcon/capabilities); check capabilities '"changeTeam":true' "$R"
+# builds from 0.3.3 list every setting with its value there; the demo lists its RCON password
+check capabilities-no-settings '0' "$(echo "$R" | grep -cE '"settings"|WDRCONSettings')"
+check capabilities-not-raw 'use_capabilities' "$(req $J1 POST /api/servers/$SID/rcon/raw '{"method":"GET","path":"/v1/capabilities"}')"
+check alternators-map 'ZoneAlternator.Factory.Circle' "$(req $J1 GET "/api/servers/$SID/rcon/alternators?map=Kavkazi")"
 check server-id '"serverId":"' "$(req $J1 GET /api/servers/$SID/rcon/serverId | grep -Eo '"serverId":"[0-9a-f]{8}')"
 check health '"uptimeSeconds"' "$(req $J1 GET /api/servers/$SID/rcon/health)"
 check config-read 'ServerName=' "$(req $J1 GET /api/servers/$SID/rcon/config)"
@@ -102,10 +108,11 @@ else
   check rotationmove 'Moved rotation entry' "$(req $J1 POST /api/servers/$SID/rcon/rotationMove '{"index":3,"direction":"up"}')"
   check settings 'ScoreTick set to 20' "$(req $J1 POST /api/servers/$SID/rcon/settings '{"scoreTick":20}')"
 fi
-# reserved slots: the live route on the plain demo, the config document under MOCK_LIVE_BUILD
+# reserved slots go through the config document: the plain demo's route takes a list (0.3.3), and
+# under MOCK_LIVE_BUILD there is none
 R=$(req $J1 POST /api/servers/$SID/rcon/reservedAdd '{"steamId":"76561198100000999"}')
 check reserved-add 'Reserved' "$R"
-[ "$LIVE" = 1 ] && check reserved-add-via-config '"via":"config"' "$R"
+check reserved-add-via-config '"via":"config"' "$R"
 check reserved-list '76561198100000999' "$(req $J1 GET /api/servers/$SID/rcon/reserved)"
 check reserved-in-doc '.DefaultReservedPlayerIds=76561198100000999' "$(req $J1 GET /api/servers/$SID/rcon/config)"
 check reserved-dup 'already' "$(req $J1 POST /api/servers/$SID/rcon/reservedAdd '{"steamId":"76561198100000999"}')"
@@ -395,6 +402,32 @@ for i in $(seq 1 10); do R=$(req $J1 GET "/api/orgs/$ORG/lists/ban/entries?inclu
 check expiry-row '"removal":"expired"' "$R"
 for i in $(seq 1 5); do R=$(req $J1 GET '/api/audit?action=list.expire'); [[ "$R" == *'"action":"list.expire"'* ]] && break; sleep 1; done
 check audit-expire '"action":"list.expire"' "$R"
+
+echo "== queue priority"
+# a group that gives a tier of the join queue: its players go in the server's config in that tier, and
+# hold no slot; on a build from before 0.3.3 they wait, and the server's line says why
+Q1=76561198100000611
+check tier-bad 'tier must be 1 to 5' "$(req $J1 POST /api/orgs/$ORG/slot-groups '{"name":"Bad tier","tier":6}')"
+GQ="{\"name\":\"VIP\",\"servers\":[\"$SID\"],\"tier\":2}"
+R=$(req $J1 POST /api/orgs/$ORG/slot-groups "$GQ"); check tier-group '"tier":2' "$R"
+GID=$(echo "$R" | grep -o '"group":{"id":"[^"]*"' | cut -d'"' -f6)
+check tier-add "\"steamId\":\"$Q1\"" "$(req $J1 POST /api/orgs/$ORG/slot-groups/$GID/entries "{\"steamId\":\"$Q1\"}")"
+check tier-on '"on":true' "$(req $J1 PUT /api/orgs/$ORG/slot-groups/$GID/switch '{"on":true}')"
+check tier-no-slot '0' "$(req $J1 GET /api/servers/$SID/rcon/reserved | grep -c $Q1)"
+intier() { req $J1 GET /api/servers/$SID/rcon/config | grep -cE "Tier=$1,SteamId=[^,]{0,3}$Q1"; }
+if [ "$LIVE" = "1" ]; then
+  check tier-waits 'This server takes no queue priority' "$(req $J1 GET /api/orgs/$ORG/lists)"
+  check tier-not-written '0' "$(intier 2)"
+else
+  check tier-written '1' "$(intier 2)"
+  check tier-listed "\"steamId\":\"$Q1\",\"name\":null,\"tier\":2,\"state\":\"applied\",\"group\":\"VIP\"" "$(req $J1 GET /api/servers/$SID/lists/queue)"
+  check tier-changed '"tier":1' "$(req $J1 PATCH /api/orgs/$ORG/slot-groups/$GID '{"tier":1}')"
+  check tier-rewritten '1' "$(intier 1)"
+  check tier-off '"on":false' "$(req $J1 PUT /api/orgs/$ORG/slot-groups/$GID/switch '{"on":false}')"
+  check tier-taken-off '0' "$(intier 1)"
+fi
+check tier-import-editor-denied 'Only an owner' "$(req $J5 GET /api/orgs/$ORG/slot-groups/$GID/import)"
+check page-tier-group '200' "$(pagecode $J1 "/orgs/$ORG/reserved/$GID")"
 
 echo "== analytics"
 sleep 12

@@ -5,10 +5,13 @@ import type { Capability } from '../capabilities';
 import { ApiError, int, str } from './http';
 import { gamePath } from './hostpolicy';
 import { classifyGameError, etagOf, GameError, parseJson, WardogsClient } from './rcon';
+import { field, named, noteStrange } from './renamed';
 import { giveRate, takeRate } from './ratelimit';
 import { steamIdRefusal } from './steam';
+import { S_SESSION } from '../config-fields';
+import { QUEUE_KEY } from '../queue-doc';
 import { reservedFromText, reservedIntoText } from '../reserved-doc';
-import { saneScores } from '../format';
+import { experiencesOn, saneScores } from '../format';
 import { MAX_CHAT } from '../chat';
 import { hideSecretValues, redactSecrets, restoreSecrets, SECRET_PLACEHOLDER } from '../config-doc';
 import { feedReportOf } from '../feed-report';
@@ -45,6 +48,20 @@ export interface ActionDef {
 const fingerprint = (text: unknown) => {
 	const s = String(text ?? '');
 	return { length: s.length, sha256: createHash('sha256').update(s).digest('hex') };
+};
+
+/**
+ * What the trail keeps of a raw request's body: JSON as it was sent (writeAudit redacts it by key
+ * name), and the fingerprint of a text body and of anything that edits the config. From 0.3.3 an
+ * edit names its setting in one field and gives the value in another, so no key says that a value is
+ * a password; raw refuses the route, and a refusal is recorded like any other.
+ */
+const rawBody = (path: unknown, body: unknown): unknown => {
+	if (typeof body === 'string') return fingerprint(body);
+	const json = body === undefined ? '' : (JSON.stringify(body) ?? '');
+	return json && (/config/i.test(str(path, 500)) || /"(edits|settings?)"\s*:/i.test(json))
+		? fingerprint(json)
+		: body;
 };
 
 // A string only: a JSON number that long arrives rounded to another 17-digit id (steam.ts).
@@ -87,6 +104,7 @@ const sameSelection = (entry: any, sel: any) => {
 async function getRotation(client: WardogsClient) {
 	const r = await client.json('GET', '/v1/rotation');
 	const entries = (r.entries || []) as any[];
+	noteStrange(client.serverId, 'rotation', r, entries);
 	return {
 		enabled: !!r.enabled,
 		mode: String(r.mode || 'ordered').toLowerCase(),
@@ -97,7 +115,7 @@ async function getRotation(client: WardogsClient) {
 			experiences: e.experiences || [],
 			lighting: e.lighting || '',
 			zoneAlternator: e.zoneAlternator || '',
-			denied: !!e.denied,
+			denied: !!field(e, 'denied'),
 			status: e.status || ''
 		}))
 	};
@@ -106,6 +124,7 @@ async function getRotation(client: WardogsClient) {
 async function getStatus(client: WardogsClient, raw = false) {
 	const s = await client.json('GET', '/v1/status');
 	const rot = s.rotation || {};
+	noteStrange(client.serverId, 'status', s, s.factionScores);
 	const idx = (v: unknown) => (v === null || v === undefined ? -1 : Number(v));
 	return {
 		serverName: s.serverName || '',
@@ -121,7 +140,7 @@ async function getStatus(client: WardogsClient, raw = false) {
 		playerCount: s.players?.current ?? 0,
 		maxPlayers: s.players?.max ?? 0,
 		// The game's own words, bound for style attributes and numeric reads: only safe shapes.
-		scores: saneScores(s.factionScores),
+		scores: saneScores(named(s.factionScores, 'colorHex')),
 		rotationNow: idx(rot.nowIndex),
 		rotationNext: idx(rot.nextIndex),
 		// Only for the connection test: fields the normaliser does not know (a build may add some).
@@ -151,6 +170,61 @@ export const configResult = (status: number, body: any, etag = '') => ({
 /** A route this build does not serve: 404 "No such endpoint." (renamed `no_route`) or a 405. */
 const isNoRoute = (err: unknown): boolean =>
 	err instanceof GameError && (err.code === 'no_route' || err.status === 405);
+
+/** A read's answer, or null where the build does not serve the route; any other failure is thrown. */
+async function servedOnly<T>(read: Promise<T>): Promise<T | null> {
+	try {
+		return await read;
+	} catch (err) {
+		if (isNoRoute(err)) return null;
+		throw err;
+	}
+}
+
+/** What the panel takes from each part of the capabilities document. */
+const CAPABILITY_FACTS = {
+	auth: ['scheme', 'header', 'maxAttemptsPerMinute', 'cooldownSeconds'],
+	limits: ['maxBodyBytes', 'maxRequestsPerMinutePerIp'],
+	config: ['writable', 'document', 'edit']
+} as const;
+
+/**
+ * The capabilities document kept to the build's own facts, by name. Since 0.3.3 the same document
+ * lists every setting of the config file with its value now, so the rest of it is the config
+ * document by another name: it stays in the panel, whatever the game says it has masked.
+ */
+function capabilityFacts(data: any): Record<string, unknown> {
+	const keep = (from: any, keys: readonly string[]) => {
+		const out: Record<string, unknown> = {};
+		for (const k of keys) {
+			const v = from?.[k];
+			if (typeof v === 'string') out[k] = v.slice(0, 200);
+			else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+		}
+		return out;
+	};
+	const facts = keep(data, ['apiVersion', 'build']);
+	for (const [part, keys] of Object.entries(CAPABILITY_FACTS)) {
+		const kept = keep(data?.[part], keys);
+		if (Object.keys(kept).length) facts[part] = kept;
+	}
+	return facts;
+}
+
+/**
+ * Whether the settings a build lists (0.3.3 on) have one RCON may change: pinned by a launch switch,
+ * kept to the file or of a part of the game that is not loaded, and it may not.
+ */
+const mayChange = (settings: unknown, section: string, key: string): boolean =>
+	(Array.isArray(settings) ? settings : []).some(
+		(s) =>
+			s?.section === section &&
+			s.key === key &&
+			s.editableInRcon === true &&
+			s.fileOnly !== true &&
+			!s.lockedBy &&
+			s.available !== false
+	);
 
 /**
  * The config document as the game serves it, RCON password and all. For the worker and the edits
@@ -290,10 +364,21 @@ export async function liveReservedIds(c: WardogsClient): Promise<string[] | null
 	}
 }
 
-/** The live route first (unless the caller knows there is none), the document otherwise. */
+/** Whether the build takes a reserved slot by the live route; one too old to say is asked by trying. */
+async function takesReserved(c: WardogsClient): Promise<boolean> {
+	const caps = (await servedOnly(ACTIONS.capabilities.run(c, {}))) as {
+		features: { reservedSlots: boolean };
+	} | null;
+	return caps?.features.reservedSlots ?? true;
+}
+
+/**
+ * The live route where the build takes one SteamID by it, the document otherwise. `viaConfig` is a
+ * caller's word for which (the list sync, the slots page); without it the build is asked.
+ */
 async function editReserved(c: WardogsClient, p: any, op: 'add' | 'remove'): Promise<unknown> {
 	const id = steamId(p.steamId);
-	if (!p.viaConfig) {
+	if (p.viaConfig === undefined ? await takesReserved(c) : !p.viaConfig) {
 		try {
 			return op === 'add'
 				? await c.json('POST', '/v1/reserved-slots', { steamId: id })
@@ -436,18 +521,27 @@ export const ACTIONS: Record<string, ActionDef> = {
 		mutating: false,
 		run: async (c) => {
 			const data = await c.json('GET', '/v1/capabilities');
-			const norm = (r: unknown) =>
-				String(r)
+			const listed = (Array.isArray(data.routes) ? data.routes : []).filter(
+				(r: unknown): r is string => typeof r === 'string'
+			);
+			const routes = listed.map((r: string) =>
+				r
 					.trim()
 					.replace(/\{[^}]*\}|:[^/\s]+/g, '*')
-					.replace(/\s+/g, ' ');
-			const routes = (data.routes || []).map(norm);
+					.replace(/\s+/g, ' ')
+			);
 			return {
-				routes: data.routes || [],
+				routes: listed,
 				features: {
 					changeTeam: routes.includes('PATCH /v1/players/*'),
 					configDocument: routes.includes('PUT /v1/config') && !!data.config?.writable,
-					reservedSlots: routes.includes('POST /v1/reserved-slots'),
+					// One SteamID a request. From 0.3.3 the path takes a list of them in another body and
+					// refuses the one ("playerIds is required"), with a route to remove a list beside it.
+					// Its answer to a list has not been seen, so there the slots go through the document,
+					// as on every live build before it.
+					reservedSlots:
+						routes.includes('POST /v1/reserved-slots') &&
+						!routes.includes('POST /v1/reserved-slots/remove'),
 					rotationEdit:
 						routes.includes('POST /v1/rotation/entries') &&
 						routes.includes('POST /v1/rotation/entries/*/move'),
@@ -457,9 +551,15 @@ export const ACTIONS: Record<string, ActionDef> = {
 					chat:
 						routes.includes('GET /v1/chat') &&
 						routes.includes('GET /v1/chat/terms') &&
-						routes.includes('POST /v1/chat/terms')
+						routes.includes('POST /v1/chat/terms'),
+					feed: routes.includes('GET /v1/feed'),
+					// Tiers of the join queue are no route but a setting, written with the document.
+					queueTiers:
+						routes.includes('PUT /v1/config') &&
+						!!data.config?.writable &&
+						mayChange(data.settings, S_SESSION, QUEUE_KEY)
 				},
-				raw: data
+				raw: capabilityFacts(data)
 			};
 		}
 	},
@@ -482,10 +582,13 @@ export const ACTIONS: Record<string, ActionDef> = {
 			// for everyone on the next poll.
 			if (!Array.isArray(d?.players))
 				throw new GameError(502, 'The server did not return a player list.', 'bad_response', d);
+			noteStrange(c.serverId, 'players', d, d.players);
 			return {
 				players: d.players.map((p: any) => {
 					// Season 3: the name the others see, kept only for a player in anonymous mode
 					const hiddenName = hiddenNameOf(p);
+					// A number or nothing: the High ping kick rule goes by it.
+					const ping = field(p, 'pingMs') ?? p.ping;
 					return {
 						name: p.name,
 						steamId: p.steamId,
@@ -493,7 +596,7 @@ export const ACTIONS: Record<string, ActionDef> = {
 						kills: p.kills ?? 0,
 						deaths: p.deaths ?? 0,
 						cash: p.cash ?? 0,
-						ping: p.pingMs ?? p.ping ?? null,
+						ping: Number.isFinite(ping) ? ping : null,
 						...(hiddenName ? { hiddenName } : {})
 					};
 				})
@@ -530,22 +633,37 @@ export const ACTIONS: Record<string, ActionDef> = {
 			if (!p.map) {
 				return { experiences: all };
 			}
+			const map = str(p.map, 100);
 			const names = new Map(all.map((e: any) => [e.id, e.display]));
-			const ids =
-				(await c.json('GET', `/v1/catalog/maps/${encodeURIComponent(str(p.map, 100))}/experiences`))
-					.experiences || [];
-			return { experiences: ids.map((id: string) => ({ id, display: names.get(id) || id })) };
+			const own = await servedOnly(
+				c.json('GET', `/v1/catalog/maps/${encodeURIComponent(map)}/experiences`)
+			);
+			// No list per map on this build (0.3.3 took it away): the whole list, less what is named
+			// for other maps, as the official console does.
+			if (!own) return { experiences: experiencesOn(map, all) };
+			return {
+				experiences: (own.experiences || []).map((id: string) => ({
+					id,
+					display: names.get(id) || id
+				}))
+			};
 		}
 	},
+	// A build that does not list a map's control zones has none to pick from.
 	alternators: {
 		cap: 'server.view',
 		mutating: false,
-		run: async (c, p) => ({
-			alternators: (
-				(await c.json('GET', `/v1/catalog/maps/${encodeURIComponent(str(p.map, 100))}/alternators`))
-					.alternators || []
-			).map((a: any) => ({ tag: a.tag, display: a.displayName || a.tag }))
-		})
+		run: async (c, p) => {
+			const d = await servedOnly(
+				c.json('GET', `/v1/catalog/maps/${encodeURIComponent(str(p.map, 100))}/alternators`)
+			);
+			return {
+				alternators: (d?.alternators || []).map((a: any) => ({
+					tag: a.tag,
+					display: a.displayName || a.tag
+				}))
+			};
+		}
 	},
 	catalog: {
 		cap: 'server.view',
@@ -563,15 +681,23 @@ export const ACTIONS: Record<string, ActionDef> = {
 	bans: {
 		cap: 'server.view',
 		mutating: false,
-		run: async (c) => ({
-			bans: ((await c.json('GET', '/v1/bans')).bans || []).map((b: any) => ({
-				steamId: b.steamId,
-				// Entries loaded from +DefaultBannedPlayerIds carry year 0001 and bannedBy "config".
-				bannedAtUtc: /^0001-/.test(b.bannedAtUtc || '') ? '' : b.bannedAtUtc || '',
-				bannedBy: b.bannedBy || '',
-				reason: b.reason || ''
-			}))
-		})
+		run: async (c) => {
+			const d = await c.json('GET', '/v1/bans');
+			const bans = d.bans || [];
+			noteStrange(c.serverId, 'bans', d, bans);
+			return {
+				bans: bans.map((b: any) => {
+					const at = String(field(b, 'bannedAtUtc') ?? '');
+					return {
+						steamId: b.steamId,
+						// Entries loaded from +DefaultBannedPlayerIds carry year 0001 and bannedBy "config".
+						bannedAtUtc: /^0001-/.test(at) ? '' : at,
+						bannedBy: b.bannedBy || '',
+						reason: b.reason || ''
+					};
+				})
+			};
+		}
 	},
 	// `document: 1` also reads DefaultReservedPlayerIds from the config document (null when the
 	// build has none), so the slots page can show which ids the running server has not caught up
@@ -899,8 +1025,8 @@ export const ACTIONS: Record<string, ActionDef> = {
 		target: (p) => str(p.steamId, 32),
 		run: (c, p) => c.json('DELETE', `/v1/bans/${steamId(p.steamId)}`)
 	},
-	// Both fall back to the config document on builds without the routes; `viaConfig: true` skips
-	// the attempt when the caller already knows (the org list sync, the slots page).
+	// Both go through the config document on builds without the routes; `viaConfig` says which when
+	// the caller already knows (the org list sync, the slots page).
 	reservedAdd: {
 		cap: 'slots.manage',
 		mutating: true,
@@ -1011,11 +1137,10 @@ export const ACTIONS: Record<string, ActionDef> = {
 		cap: 'rcon.raw',
 		mutating: true,
 		target: (p) => `${str(p.method, 10).toUpperCase()} ${str(p.path, 300)}`,
-		// Text bodies (config documents) are fingerprinted; JSON bodies are kept, redacted by key and line.
 		audit: (p) => ({
 			method: str(p.method, 10).toUpperCase(),
 			path: str(p.path, 500),
-			body: typeof p.body === 'string' ? fingerprint(p.body) : p.body
+			body: rawBody(p.path, p.body)
 		}),
 		run: async (c, p) => {
 			const method = str(p.method, 10).toUpperCase();
@@ -1041,6 +1166,13 @@ export const ACTIONS: Record<string, ActionDef> = {
 					403,
 					"The config document is not served through raw: use the 'config', 'configValidate' and 'configApply' actions.",
 					'use_config_actions'
+				);
+			// Since 0.3.3 it lists every setting of that document with its value.
+			if (/^\/v1\/capabilities(?![a-z0-9_-])/i.test(route))
+				throw new ApiError(
+					403,
+					"What a build serves is not read through raw: use the 'capabilities' action.",
+					'use_capabilities'
 				);
 			// Players' chat is read with its own capability and never by a key, and its terms are the
 			// organisation's owners' to accept: neither is to be had by the back door.

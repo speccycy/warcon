@@ -45,6 +45,7 @@ import {
 	type ParsedKill,
 	type ParsedState
 } from './feed-core';
+import { tellUnread } from './renamed';
 
 const hashToken = (token: string): string =>
 	createHash('sha256').update(token, 'utf8').digest('hex');
@@ -266,6 +267,7 @@ export async function ingestBatch(
 	} catch (err) {
 		throw new ApiError(400, err instanceof Error ? err.message : 'Malformed batch.');
 	}
+	for (const { what, shape } of batch.unread) tellUnread(serverId, what, shape, now.getTime());
 	let fresh: ParsedKill[] = batch.kills;
 	let states: ParsedState[] = [];
 	let ends: ParsedEnd[] = [];

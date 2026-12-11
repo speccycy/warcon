@@ -8,15 +8,17 @@
 import { createHash } from 'node:crypto';
 import type { GameResponse } from './transport';
 import { rotationFromText } from '../rotation-doc';
-import { getScalar, parseIni } from '../config-doc';
+import { getArray, getScalar, parseIni } from '../config-doc';
 import {
 	hasReservedKey,
 	reservedFromText,
 	reservedIntoText,
 	reservedSlotsHeld
 } from '../reserved-doc';
-import { S_STATE } from '../config-fields';
+import { S_SESSION, S_STATE } from '../config-fields';
+import { QUEUE_KEY } from '../queue-doc';
 import { WELCOME_KEYS, WELCOME_LINES_KEY, welcomeLinesFromText } from '../welcome-doc';
+import { scrambled } from './renamed';
 import { checkWelcome, refusedWelcome, WELCOME_LIMITS } from '../welcome-text';
 
 export const MOCK_PASSWORD = 'demo';
@@ -211,6 +213,7 @@ const JOINERS = [
 // and report the live build string, so that build's behaviour can be exercised without a real server.
 const LIVE_BUILD_MISSING = new Set([
 	'POST /v1/reserved-slots',
+	'POST /v1/reserved-slots/remove',
 	'DELETE /v1/reserved-slots/{steamId}',
 	'POST /v1/rotation/entries',
 	'DELETE /v1/rotation/entries/{index}',
@@ -225,6 +228,11 @@ const LIVE_BUILD_MISSING = new Set([
 	'GET /v1/chat'
 ]);
 const liveBuild = () => /^(1|true|yes)$/i.test(process.env.MOCK_LIVE_BUILD || '');
+// Routes the game has taken away (0.3.3, 2026-12-10): served under MOCK_LIVE_BUILD alone, which
+// stands in for a build from before. The official console reads the whole list of experiences then.
+const RETIRED = new Set(['GET /v1/catalog/maps/{map}/experiences']);
+/** 0.3.3 sends some fields under scrambled names (renamed.ts); a build from before sends none so. */
+const asSent = (o: object) => (liveBuild() ? o : scrambled(o));
 // With MOCK_LIVE_ADDS=now as well, a slot added to the document is reserved at once while one taken
 // out stays until a restart: what a live server was seen doing once (2026-09-15). Unset, both wait.
 const liveAddsNow = () => liveBuild() && /^now$/i.test(process.env.MOCK_LIVE_ADDS || '');
@@ -275,8 +283,10 @@ const prematchMinimum = (text: string): number => {
 	);
 	return Number.isInteger(n) && n >= 0 ? n : PREMATCH_MINIMUM;
 };
-const servedRoutes = () =>
-	liveBuild() ? CAPABILITY_ROUTES.filter((r) => !LIVE_BUILD_MISSING.has(r)) : CAPABILITY_ROUTES;
+const servedRoutes = () => {
+	const missing = liveBuild() ? LIVE_BUILD_MISSING : RETIRED;
+	return CAPABILITY_ROUTES.filter((r) => !missing.has(r));
+};
 
 const CAPABILITY_ROUTES = [
 	'GET /v1/capabilities',
@@ -309,6 +319,7 @@ const CAPABILITY_ROUTES = [
 	'PATCH /v1/settings',
 	'GET /v1/reserved-slots',
 	'POST /v1/reserved-slots',
+	'POST /v1/reserved-slots/remove',
 	'DELETE /v1/reserved-slots/{steamId}',
 	'GET /v1/sponsor',
 	'GET /v1/audit',
@@ -803,15 +814,17 @@ const WELCOME_OVERRIDES = [
 function configSections(): typeof CONFIG_SECTIONS {
 	if (!liveBuild())
 		return CONFIG_SECTIONS.map((c) =>
-			c.section === S_STATE
-				? {
-						...c,
-						description:
-							'Team balance rules and the welcome message. The running match keeps its current values; the config values are read when a match starts.',
-						allowedKeys: [...c.allowedKeys, ...WELCOME_KEYS],
-						keyOverrides: WELCOME_OVERRIDES
-					}
-				: c
+			c.section === S_SESSION
+				? { ...c, allowedKeys: [...c.allowedKeys, QUEUE_KEY] }
+				: c.section === S_STATE
+					? {
+							...c,
+							description:
+								'Team balance rules and the welcome message. The running match keeps its current values; the config values are read when a match starts.',
+							allowedKeys: [...c.allowedKeys, ...WELCOME_KEYS],
+							keyOverrides: WELCOME_OVERRIDES
+						}
+					: c
 		);
 	const pin = (key: string, lockedBy: string, appliesWhen: string) => ({
 		key,
@@ -1034,7 +1047,7 @@ function feedResult(s: State): void {
 export function drainMockFeed(key: string): Record<string, unknown> | null {
 	const s = states.get(key);
 	if (!s || !s.feed.length) return null;
-	const events = s.feed.splice(0);
+	const events = s.feed.splice(0).map(asSent);
 	return { serverId: `demo-${key}`, serverName: s.serverName, events };
 }
 
@@ -1138,14 +1151,48 @@ function parseBody(body?: string): any {
 }
 
 function entryOut(e: Entry, i: number, s: State) {
-	return {
+	return asSent({
 		map: e.map,
 		experiences: e.experiences,
 		lighting: e.lighting,
 		zoneAlternator: e.zoneAlternator || undefined,
 		denied: e.denied,
 		status: i === s.rotation.nowIndex ? 'now' : i === s.rotation.nextIndex ? 'next' : ''
-	};
+	});
+}
+
+/** The document's settings that hold a list. */
+const LISTS = new Set([
+	'DefaultBannedPlayerIds',
+	'DefaultReservedPlayerIds',
+	'PlayerIdentityEntries',
+	QUEUE_KEY,
+	'RotationEntries',
+	'ServerWelcomeMessageLines'
+]);
+
+/**
+ * From 0.3.3 the capabilities document also lists the config file's settings, each with its value
+ * now. The RCON password is among them unmasked here: what the game masks has not been seen, and no
+ * value of the list may leave the panel (capabilityFacts in actions.ts).
+ */
+function describedSettings(s: State) {
+	const doc = parseIni(s.configText);
+	return configSections().flatMap((c) =>
+		c.allowedKeys.map((key) => ({
+			id: `${c.section.split('.').at(-1)}.${key}`,
+			section: c.section,
+			key,
+			array: LISTS.has(key),
+			value: LISTS.has(key)
+				? getArray(doc, c.section, key).join(',')
+				: (getScalar(doc, c.section, key) ?? (key === 'Password' ? MOCK_PASSWORD : '')),
+			takesEffect: c.appliesWhen,
+			...(c.section === '/Script/WDRCON.WDRCONSettings'
+				? { fileOnly: true }
+				: { editableInRcon: true })
+		}))
+	);
 }
 
 export function mockHandle(
@@ -1171,7 +1218,7 @@ export function mockHandle(
 		);
 	}
 	if (body !== undefined && Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES)
-		return fail(413, 'Request body too large.', 'payload_too_large');
+		return fail(413, 'Request body too large.', 'request_too_large');
 	const s = stateFor(key);
 	const [path, query = ''] = rawPath.split('?');
 	const qs = new URLSearchParams(query);
@@ -1189,6 +1236,8 @@ export function mockHandle(
 			)
 			.join('/')}`;
 		if (LIVE_BUILD_MISSING.has(pattern)) return fail(404, 'No such endpoint.', 'not_found');
+	} else if (m === 'GET' && p[0] === 'catalog' && p[1] === 'maps' && p[3] === 'experiences') {
+		return fail(404, 'No such endpoint.', 'not_found');
 	}
 	if (route === 'GET capabilities') {
 		// The document live build CL-501228 sends (2026-09-14), with the demo's own build string.
@@ -1198,7 +1247,8 @@ export function mockHandle(
 			auth: { scheme: 'bearer', header: 'Authorization' },
 			limits: { maxBodyBytes: MAX_BODY_BYTES, maxRequestsPerMinutePerIp: 600 },
 			config: { writable: true, document: '/v1/config' },
-			routes: servedRoutes()
+			routes: servedRoutes(),
+			...(liveBuild() ? {} : { settings: describedSettings(s) })
 		});
 	}
 	if (route === 'GET health') {
@@ -1282,11 +1332,9 @@ export function mockHandle(
 				: { scoreCap: s.scoreCap, matchSeconds: Math.floor((Date.now() - s.matchStart) / 1000) }),
 			// The live server reports MaxPlayers less the slots MaxReservedSlots holds back (98 for 100).
 			players: { current: s.players.length, max: publicSlots(s) },
-			factionScores: s.factions.map((f) => ({
-				name: f.name,
-				colorHex: f.colorHex,
-				score: Math.floor(f.score)
-			})),
+			factionScores: s.factions.map((f) =>
+				asSent({ name: f.name, colorHex: f.colorHex, score: Math.floor(f.score) })
+			),
 			rotation: {
 				nowIndex: s.rotation.nowIndex,
 				nextIndex: s.rotation.enabled ? s.rotation.nextIndex : null
@@ -1298,7 +1346,7 @@ export function mockHandle(
 		return ok({
 			players: liveBuild()
 				? s.players.map(({ hiddenName: _h, anonymous: _a, ...before }) => before)
-				: s.players
+				: s.players.map(asSent)
 		});
 	}
 	if (p[0] === 'players' && p[1]) {
@@ -1337,7 +1385,7 @@ export function mockHandle(
 		}
 	}
 	if (route === 'GET bans') {
-		return ok({ bans: s.bans });
+		return ok({ bans: s.bans.map(asSent) });
 	}
 	if (route === 'POST bans') {
 		if (!/^\d{17}$/.test(String(b.steamId || ''))) {
@@ -1521,20 +1569,34 @@ export function mockHandle(
 	if (route === 'GET reserved-slots') {
 		return ok({ reservedSlots: s.reserved });
 	}
-	if (route === 'POST reserved-slots') {
-		if (!/^\d{17}$/.test(String(b.steamId || ''))) {
-			return fail(400, 'steamId must be a 17-digit SteamID64.');
-		}
-		if (s.reserved.includes(b.steamId)) {
-			return fail(409, `SteamId ${b.steamId} is already reserved.`, 'already_reserved');
-		}
+	// The list-taking routes of 0.3.3: the body is the official console's reference (2026-12-10), the
+	// refusal what a live server (CL-548173) answers the single steamId of before. Its answer to a
+	// list has not been seen; the reference calls it plain text.
+	if (route === 'POST reserved-slots' || route === 'POST reserved-slots/remove') {
+		const ids: unknown = b.playerIds;
+		if (!Array.isArray(ids) || !ids.length)
+			return fail(400, 'Error: playerIds is required.', 'missing_input');
+		if (!ids.every((id) => /^\d{17}$/.test(String(id))))
+			return fail(400, 'Error: playerIds takes SteamID64s.', 'bad_body');
+		const adding = !p[1];
+		const named = [...new Set(ids.map(String))];
+		const moved = named.filter((id) => s.reserved.includes(id) !== adding);
 		// The list has no length limit: MaxReservedSlots holds player slots back, it does not cap it.
-		s.reserved.push(b.steamId);
+		s.reserved = adding
+			? [...s.reserved, ...moved]
+			: s.reserved.filter((id) => !moved.includes(id));
 		// Persisted to the document like the real server, whose revision moves with the file.
-		s.configText = reservedIntoText(s.configText, s.reserved);
-		s.configRevision++;
-		log(s, 'COMMAND', `reserved add ${b.steamId}`);
-		return ok({ message: `Reserved slot added for ${b.steamId}.` });
+		if (moved.length) {
+			s.configText = reservedIntoText(s.configText, s.reserved);
+			s.configRevision++;
+		}
+		log(s, 'COMMAND', `reserved ${adding ? 'add' : 'remove'} ${named.join(' ')}`);
+		const rest = named.length - moved.length;
+		return ok({
+			message: adding
+				? `Added ${moved.length}, already listed ${rest}.`
+				: `Removed ${moved.length}, not listed ${rest}.`
+		});
 	}
 	if (m === 'DELETE' && p[0] === 'reserved-slots' && p[1]) {
 		if (!s.reserved.includes(p[1])) {
