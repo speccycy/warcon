@@ -41,6 +41,7 @@ import {
 	FEED_TOKEN_PREFIX,
 	isTeamKill,
 	parseBatch,
+	parseFeedBearer,
 	type ParsedEnd,
 	type ParsedKill,
 	type ParsedState
@@ -143,6 +144,69 @@ export async function mintFeedToken(
 		orgId: server.orgId,
 		category: 'server',
 		action: server.feedTokenHash ? 'feed.rotate' : 'feed.enable',
+		outcome: 'ok'
+	});
+	return token;
+}
+
+/** Adopt a token already in the game's file, without changing the game or its history. */
+export async function importFeedToken(
+	env: Env,
+	req: Request,
+	actor: SessionUser,
+	server: ServerRow,
+	value: unknown
+): Promise<string> {
+	const token = typeof value === 'string' ? value.trim() : '';
+	if (!token || parseFeedBearer(`Bearer ${token}`) !== token)
+		throw new ApiError(
+			400,
+			'Enter an existing Warcon kill feed token (wkf_ followed by 43 characters).',
+			'invalid_feed_token'
+		);
+
+	const hash = hashToken(token);
+	const [existing] = await env.db
+		.select({ id: servers.id })
+		.from(servers)
+		.where(eq(servers.feedTokenHash, hash));
+	const duplicate = () =>
+		new ApiError(
+			409,
+			'This kill feed token is already assigned to another server.',
+			'feed_token_in_use'
+		);
+	if (existing && existing.id !== server.id) throw duplicate();
+	try {
+		await env.db
+			.update(servers)
+			.set({
+				feedTokenEnc: encryptSecret(env, token),
+				feedTokenHash: hash,
+				// The token is already in the game; its creation time is not known. Do not
+				// tell the owner a game restart is required just because it was imported.
+				feedTokenAt: null
+			})
+			.where(eq(servers.id, server.id));
+	} catch (err) {
+		// The unique index on feed_token_hash is the final, race-safe duplicate check.
+		type SqlFailure = { code?: string; errno?: string; cause?: SqlFailure };
+		const failure = err as SqlFailure | null;
+		if (
+			[failure?.code, failure?.errno, failure?.cause?.code, failure?.cause?.errno].includes(
+				'23505'
+			)
+		)
+			throw duplicate();
+		throw err;
+	}
+	tokenCache.clear();
+	await writeAudit(env, req, {
+		actor,
+		server: { id: server.id, name: server.name },
+		orgId: server.orgId,
+		category: 'server',
+		action: 'feed.import',
 		outcome: 'ok'
 	});
 	return token;

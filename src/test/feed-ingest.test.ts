@@ -1,15 +1,16 @@
 // The kill feed against a real database: the game sends a batch again when it did not hear back,
 // and the copy can arrive while the first is still being written.
 import { beforeAll, describe, expect, spyOn, test } from 'bun:test';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { and, asc, eq } from 'drizzle-orm';
 import type { RequestEvent } from '@sveltejs/kit';
 import type { Env } from '$lib/server/env';
 import { kills, matchEvents, serverLive, servers } from '$lib/server/db/schema';
-import { ingestBatch, mintFeedToken } from '$lib/server/feed';
+import { feedSetup, ingestBatch, mintFeedToken, resolveFeedToken } from '$lib/server/feed';
 import { resetRates } from '$lib/server/ratelimit';
 import { POST as ingest } from '../routes/api/ingest/events/+server';
-import { stubGateway } from './call';
+import { callApi, stubGateway } from './call';
+import { PATCH as importToken } from '../routes/api/servers/[id]/feed/+server';
 import { hasTestDb, testEnv } from './db';
 import { seedWorld } from './world';
 
@@ -101,6 +102,57 @@ describe.skipIf(!hasTestDb)('kill feed ingest', () => {
 				.from(kills)
 				.where(and(eq(kills.serverId, serverId), eq(kills.eventId, eventId)))
 		).length;
+
+	test('an owner can import an existing feed token without changing history or requiring a restart', async () => {
+		const w = await seedWorld(env);
+		const request = new Request('http://localhost/');
+		const getRow = async (id: string) =>
+			(await env.db.select().from(servers).where(eq(servers.id, id)))[0];
+		const old = await mintFeedToken(env, request, w.users.owner!, await getRow(w.server.id));
+		const existing = 'wkf_' + randomBytes(32).toString('base64url');
+		const eventId = randomUUID();
+		await ingestBatch(env, w.server.id, batchOf([eventId]));
+		expect(await resolveFeedToken(env, old)).toBe(w.server.id);
+		const put = (user: typeof w.users.owner, id: string, token: unknown) =>
+			callApi(importToken, user, { method: 'PATCH', params: { id }, body: { token } });
+
+		expect((await put(w.users.admin, w.server.id, existing)).status).toBe(403);
+		expect((await put(w.users.keyAll, w.server.id, existing)).status).toBe(403);
+		expect((await put(w.users.owner, w.server.id, 'invalid')).status).toBe(400);
+		expect(await resolveFeedToken(env, old)).toBe(w.server.id);
+
+		const saved = await put(w.users.owner, w.server.id, existing);
+		expect(saved.status).toBe(200);
+		expect(saved.body).toMatchObject({ token: existing, configured: true, tokenAt: null });
+		const row = await getRow(w.server.id);
+		expect(row.feedTokenEnc).not.toBe(existing);
+		expect(row.feedTokenHash).not.toBe(existing);
+		expect((await feedSetup(env, row, true)).token).toBe(existing);
+		expect((await feedSetup(env, row, false)).token).toBe('');
+		expect(await resolveFeedToken(env, old)).toBeNull();
+		expect(await resolveFeedToken(env, existing)).toBe(w.server.id);
+		expect(await stored(w.server.id, eventId)).toBe(1);
+
+		const duplicate = await put(w.users.owner, w.otherServer.id, existing);
+		expect(duplicate.status).toBe(409);
+		expect(duplicate.code).toBe('feed_token_in_use');
+		expect(JSON.stringify(duplicate.body)).not.toContain(existing);
+		expect((await getRow(w.otherServer.id)).feedTokenHash).toBeNull();
+		expect(await resolveFeedToken(env, existing)).toBe(w.server.id);
+		expect((await put(w.users.owner, w.server.id, existing)).status).toBe(200);
+
+		stubGateway();
+		const nextEvent = randomUUID();
+		const response = await ingest({
+			request: new Request('http://localhost/api/ingest/events', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', authorization: `Bearer ${existing}` },
+				body: JSON.stringify(batchOf([nextEvent]))
+			})
+		} as unknown as RequestEvent);
+		expect(response.status).toBe(200);
+		expect(await stored(w.server.id, nextEvent)).toBe(1);
+	});
 
 	test('a batch that arrives many times at once is written once', async () => {
 		const w = await seedWorld(env);

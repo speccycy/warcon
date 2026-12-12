@@ -62,6 +62,8 @@
 	}
 	let feed = $state<FeedSetup | null>(null);
 	let feedBusy = $state(false);
+	let importFor = $state('');
+	let existingToken = $state('');
 	let feedPath = $derived(`/api/servers/${encodeURIComponent(id)}/feed`);
 	async function loadFeed() {
 		try {
@@ -115,6 +117,24 @@
 				'ok'
 			);
 		await loadFeed();
+	}
+	async function useExistingFeedToken() {
+		if (feedBusy || importFor !== id || !existingToken.trim()) return;
+		const path = feedPath;
+		feedBusy = true;
+		try {
+			const next = await api<FeedSetup>('PATCH', path, { token: existingToken.trim() });
+			if (feedPath === path) {
+				feed = next;
+				existingToken = '';
+				importFor = '';
+			}
+			toast('Existing token saved in Warcon. No game config was changed.', 'ok');
+		} catch (err) {
+			toast(errorMessage(err), 'err');
+		} finally {
+			feedBusy = false;
+		}
 	}
 	async function rotateFeed() {
 		if (
@@ -234,7 +254,7 @@
 		],
 		token: () => [
 			"The token in the server's file is not this server's.",
-			'Most often a line from before Replace token: only the newest token is taken. Copy the line again, put it in place of the old one and restart the server.'
+			'If the game already has an earlier Warcon token, use Use existing token to adopt it here. Otherwise copy the current line to the host and restart the server.'
 		],
 		panel: (d) => [
 			`This panel answers the game with an error (${d.endpoint?.lastHttpStatus}).`,
@@ -536,6 +556,14 @@
 		{/if}
 		{#if data.server.manager && feed}
 			<span class="ml-auto inline-flex flex-wrap gap-1.5">
+				<button
+					class="btn btn-sm"
+					disabled={feedBusy}
+					onclick={() => {
+						existingToken = '';
+						importFor = id;
+					}}>Use existing token</button
+				>
 				{#if feed.configured}
 					<button class="btn btn-sm" disabled={feedBusy} onclick={rotateFeed}>Replace token</button>
 					<button class="btn btn-sm btn-danger" disabled={feedBusy} onclick={disableFeed}
@@ -551,6 +579,50 @@
 			</span>
 		{/if}
 	</div>
+	{#if data.server.manager && feed && importFor === id}
+		<form
+			class="rounded-ctl mb-3 space-y-2 border border-white/10 p-3"
+			onsubmit={(event) => {
+				event.preventDefault();
+				void useExistingFeedToken();
+			}}
+		>
+			<label class="block">
+				<span class="field-label">Existing kill feed token</span>
+				<input
+					class="input font-mono"
+					type="password"
+					autocomplete="off"
+					spellcheck={false}
+					placeholder="wkf_..."
+					bind:value={existingToken}
+					disabled={feedBusy}
+					required
+				/>
+			</label>
+			<p class="note">
+				Paste the token already in this game's ServerSettings.ini. This replaces the token in
+				Warcon only; the game config and stored kills are not changed. Use a different token for
+				every server. If the pasted token is correct, no game restart is needed.
+			</p>
+			<div class="flex justify-end gap-2">
+				<button
+					type="button"
+					class="btn btn-sm"
+					disabled={feedBusy}
+					onclick={() => {
+						existingToken = '';
+						importFor = '';
+					}}>Cancel</button
+				>
+				<button
+					type="submit"
+					class="btn btn-sm btn-primary"
+					disabled={feedBusy || !existingToken.trim()}>Save token</button
+				>
+			</div>
+		</form>
+	{/if}
 	{#if feed?.configured && feed.state === 'silent' && eventFeed}
 		<div class="mb-3 rounded-ctl border border-warn/30 bg-warn/10 p-3 text-[13px]">
 			{#if diagnosis?.fault}

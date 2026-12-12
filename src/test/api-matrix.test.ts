@@ -144,6 +144,7 @@ const MATRIX: Record<string, Policy | typeof PER_LIST> = {
 	'PATCH api/servers/[id]': 'manager',
 	'DELETE api/servers/[id]': 'manager',
 	'POST api/servers/[id]/feed': 'manager',
+	'PATCH api/servers/[id]/feed': 'manager',
 	'DELETE api/servers/[id]/feed': 'manager',
 	'POST api/servers/[id]/stats/purge': 'manager',
 	'GET api/servers/[id]/grants': 'manager',

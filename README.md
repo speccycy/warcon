@@ -1283,6 +1283,12 @@ the line again and restart the server. The list can hold other endpoints beside 
 place of the old one. `EventFeedServerName` is the name the game sends with each batch; Warcon
 goes by the token, so keep one such line if the file already has it.
 
+**Use existing token** (INFINITYHUB fork): if the game already has a valid Warcon token, an org
+owner can paste it on the Config tab under Kill feed. Only Warcon's stored credential changes;
+no game config is written, no restart is needed if the token matches, and existing kill history
+is kept. Tokens must be unique across servers and retain the `wkf_` format. The authenticated
+owner-only `PATCH /api/servers/:id/feed` accepts `{ "token": "wkf_…" }`.
+
 A token is not a working feed, so the panel checks what actually arrives. A Season 2 server posts
 its match state within a minute or two of starting, with nobody on, and reads its feed lines only
 at that start. So when a server with a token has sent nothing in the five minutes after its game
